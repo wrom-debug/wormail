@@ -1,0 +1,31 @@
+name: wormail
+
+services:
+  dev:
+    build:
+      context: .
+      network: host
+      args:
+        INSTALL_DEV_TOOLS: "1"
+    image: wormail-dev:latest
+    container_name: wormail-dev
+    working_dir: /work
+    # host 网络：容器内绑定 127.0.0.1:8765 即可被 Windows 浏览器访问
+    # （WSL2 有 localhost 转发）。若改回端口映射模式，见下方注释。
+    network_mode: host
+    # ports:
+    #   - "8765:8765"
+    volumes:
+      - .:/work
+      # 依赖缓存单独放卷里，避免污染宿主目录、加快重建
+      - cargo-registry:/usr/local/cargo/registry
+    environment:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      # 用端口映射模式时改成 0.0.0.0:8765
+      WORMAIL_BIND: 127.0.0.1:8765
+    command: ["sleep", "infinity"]
+    restart: unless-stopped
+
+volumes:
+  cargo-registry:

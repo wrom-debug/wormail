@@ -1,0 +1,31 @@
+[package]
+name = "wormail"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes-gcm = "0.11.1"
+anyhow = "1.0.105"
+base64 = "0.22"
+axum = { version = "0.8", features = ["json", "multipart"] }
+getrandom = "0.3"
+mail-parser = { version = "1.0", features = ["full_encoding"] }
+mime_guess = "2.0.5"
+open = "5.4.5"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rust-embed = "8.14.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tower-http = { version = "0.7.1", features = ["trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+lettre = { version = "0.11.25", default-features = false, features = ["smtp-transport", "native-tls", "builder"] }
+native-tls = "0.2.18"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

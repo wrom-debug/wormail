@@ -1,0 +1,60 @@
+pub mod queries;
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+
+pub const SCHEMA: &str = include_str!("schema.sql");
+
+/// 打开（必要时创建）数据库，启用 WAL、外键与忙等待。
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建数据库目录 {}", parent.display()))?;
+    }
+    let conn = Connection::open(path)
+        .with_context(|| format!("无法打开数据库 {}", path.display()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
+    queries::ensure_default_folders(&conn)?;
+    Ok(conn)
+}
+
+/// 轻量迁移：为老库补上 folders.parent_id。
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_parent: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('folders') WHERE name = 'parent_id'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_parent == 0 {
+        conn.execute_batch(
+            "ALTER TABLE folders ADD COLUMN parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE;",
+        )?;
+    }
+    Ok(())
+}
+
+/// 以只读方式打开（导出/恢复时读取外部备份文件）。
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("无法只读打开 {}", path.display()))?;
+    Ok(conn)
+}
+
+/// 在内存里建一份空 schema 库（选择性导出用）。
+pub fn open_in_memory() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn)
+}

@@ -1,0 +1,1902 @@
+'use strict';
+
+// ---------------------------------------------------------------- 工具
+
+const state = {
+  accounts: [],
+  folders: {},          // accountId -> Folder[]
+  currentAccountId: null,
+  currentFolderId: null,
+  currentMessageId: null,
+  page: 1,
+  pageSize: 50,
+  total: 0,
+  search: '',
+  folderAction: null,
+  accountEdit: null,
+  importTaskId: null,
+  pendingFiles: [],
+  taskTimer: null,
+};
+
+async function api(path, options = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  const res = await fetch(path, { ...options, headers });
+  if (!res.ok) {
+    let message = res.statusText;
+    try {
+      const data = await res.json();
+      if (data && data.error) message = data.error;
+    } catch (_) { /* 非 JSON 错误体 */ }
+    throw new Error(message);
+  }
+  const type = res.headers.get('content-type') || '';
+  return type.includes('application/json') ? res.json() : res.text();
+}
+
+// 图标来自 Lucide（MIT），内联 SVG，无需联网
+const ICON_PATHS = {
+  inbox: '<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
+  drafts: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>',
+  sent: '<path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/>',
+  trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/>',
+  junk: '<path d="M4 4h16v16H4z"/><path d="m4 4 16 16M20 4 4 20"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+};
+
+const FOLDER_ICON_BY_TYPE = { inbox: 'inbox', drafts: 'drafts', sent: 'sent', trash: 'trash', junk: 'junk' };
+
+function iconSvg(name, className = 'folder-icon') {
+  const span = document.createElement('span');
+  span.className = className;
+  const body = ICON_PATHS[name] || ICON_PATHS.folder;
+  span.innerHTML = `<svg viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+  return span;
+}
+
+function folderIcon(folder) {
+  return iconSvg(FOLDER_ICON_BY_TYPE[folder.type] || 'folder');
+}
+
+function $(id) { return document.getElementById(id); }
+
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key === 'class') node.className = value;
+    else if (key === 'text') node.textContent = value;
+    else if (key === 'dataset') Object.assign(node.dataset, value);
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (value !== null && value !== undefined) node.setAttribute(key, value);
+  }
+  for (const child of [].concat(children)) {
+    if (child == null) continue;
+    node.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+try {
+  state.collapsedAccounts = new Set(
+    JSON.parse(localStorage.getItem('wormail.collapsedAccounts') || '[]'),
+  );
+} catch (_) {
+  state.collapsedAccounts = new Set();
+}
+
+function toggleAccount(accountId) {
+  if (state.collapsedAccounts.has(accountId)) state.collapsedAccounts.delete(accountId);
+  else state.collapsedAccounts.add(accountId);
+  try {
+    localStorage.setItem('wormail.collapsedAccounts', JSON.stringify([...state.collapsedAccounts]));
+  } catch (_) { /* 忽略存储失败 */ }
+  renderSidebar();
+}
+
+let toastTimer = null;
+function toast(message, isError = false) {
+  const box = $('toast');
+  box.textContent = message;
+  box.className = 'toast' + (isError ? ' error' : '');
+  box.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { box.hidden = true; }, isError ? 6000 : 3200);
+}
+
+function fmtDate(unix) {
+  if (!unix) return '—';
+  const d = new Date(unix * 1000);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const pad = (n) => String(n).padStart(2, '0');
+  if (sameDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.getFullYear() === now.getFullYear()) return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function fmtFullDate(unix) {
+  if (!unix) return '';
+  const d = new Date(unix * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtSize(bytes) {
+  if (bytes == null) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// ---------------------------------------------------------------- 弹窗
+
+function openModal(id) { $(id).hidden = false; }
+function closeModal(id) {
+  $(id).hidden = true;
+  if (id === 'modal-import') stopTaskPolling();
+  if (id === 'modal-preview') $('preview-body').replaceChildren();
+}
+
+document.addEventListener('click', (event) => {
+  const closer = event.target.closest('[data-close]');
+  if (closer) closeModal(closer.dataset.close);
+  for (const backdrop of document.querySelectorAll('.modal-backdrop')) {
+    if (event.target !== backdrop) continue;
+    // 用户编辑/新建表单必须点「取消」或「确认」才关闭，避免误触丢失输入
+    if (backdrop.id === 'modal-account') continue;
+    closeModal(backdrop.id);
+  }
+});
+
+// ---------------------------------------------------------------- 账户 / 文件夹
+
+async function loadAccounts() {
+  state.accounts = await api('/api/accounts');
+  state.folders = {};
+  for (const account of state.accounts) {
+    state.folders[account.id] = await api(`/api/accounts/${account.id}/folders`);
+  }
+  renderSidebar();
+  ensureSelection();
+}
+
+function ensureSelection() {
+  const exists = state.accounts.some(
+    (a) => a.id === state.currentAccountId && (state.folders[a.id] || []).some((f) => f.id === state.currentFolderId)
+  );
+  if (exists) return;
+  for (const account of state.accounts) {
+    const folders = state.folders[account.id] || [];
+    const inbox = folders.find((f) => f.type === 'inbox') || folders[0];
+    if (inbox) {
+      selectFolder(account.id, inbox.id);
+      return;
+    }
+  }
+  state.currentAccountId = null;
+  state.currentFolderId = null;
+  renderList();
+  renderReader(null);
+}
+
+const SYSTEM_FOLDER_TYPES = new Set(['inbox', 'drafts', 'sent', 'trash', 'junk']);
+function isSystemFolder(folder) { return SYSTEM_FOLDER_TYPES.has(folder.type); }
+
+const SYSTEM_FOLDER_RANK = { inbox: 0, drafts: 1, sent: 2, trash: 3, junk: 4 };
+
+function folderRank(folder) {
+  return Object.prototype.hasOwnProperty.call(SYSTEM_FOLDER_RANK, folder.type)
+    ? SYSTEM_FOLDER_RANK[folder.type]
+    : 99;
+}
+
+function sortedFolders(accountId) {
+  return (state.folders[accountId] || [])
+    .slice()
+    .sort((a, b) => (folderRank(a) - folderRank(b))
+      || (a.sort_order - b.sort_order)
+      || (a.id - b.id));
+}
+
+function childFolders(accountId, parentId) {
+  return sortedFolders(accountId).filter((folder) => (folder.parent_id ?? null) === parentId);
+}
+
+function renderSidebar() {
+  const sidebar = $('sidebar-content');
+  sidebar.replaceChildren();
+
+  if (!state.accounts.length) {
+    sidebar.append(el('div', { class: 'sidebar-empty' }, '还没有账户，点击右上角「新建账户」开始。'));
+    return;
+  }
+
+  for (const account of state.accounts) {
+    const collapsed = state.collapsedAccounts.has(account.id);
+    const block = el('div', { class: 'account' });
+    block.append(el('div', { class: 'account-head' }, [
+      el('button', {
+        class: 'account-toggle',
+        title: collapsed ? '展开文件夹' : '折叠文件夹',
+        onclick: (event) => { event.stopPropagation(); toggleAccount(account.id); },
+      }, collapsed ? '▸' : '▾'),
+      el('div', {
+        class: 'account-email',
+        title: `${account.email_address}${account.protocol ? ' · ' + account.protocol : ''}`,
+      }, account.display_name || account.email_address),
+      el('div', { class: 'account-tools' }, [
+        (account.protocol === 'pop3' || account.protocol === 'imap')
+          ? el('button', {
+              class: 'ghost', title: '收取邮件（POP3 / IMAP）', text: '⭳',
+              onclick: (event) => { event.stopPropagation(); syncAccount(account); },
+            })
+          : null,
+        el('button', {
+          class: 'ghost', title: '新建文件夹', text: '＋',
+          onclick: (event) => { event.stopPropagation(); openFolderDialog('create', account, null); },
+        }),
+        el('button', {
+          class: 'ghost', title: '删除账户', text: '🗑',
+          onclick: (event) => { event.stopPropagation(); deleteAccount(account); },
+        }),
+      ]),
+    ]));
+
+    const tree = el('div', { class: 'folder-tree' });
+    if (collapsed) {
+      tree.hidden = true;
+    } else {
+      renderFolderTree(tree, account, null, 0);
+      if (!childFolders(account.id, null).length) {
+        tree.append(el('div', { class: 'sidebar-empty' }, '（无文件夹）'));
+      }
+    }
+    block.append(tree);
+    sidebar.append(block);
+  }
+}
+
+function renderFolderTree(container, account, parentId, depth) {
+  for (const folder of childFolders(account.id, parentId)) {
+    const active = account.id === state.currentAccountId && folder.id === state.currentFolderId;
+    const row = el('div', {
+      class: 'folder' + (active ? ' active' : ''),
+      style: `padding-left:${10 + depth * 14}px`,
+      title: folder.name,
+      onclick: () => selectFolder(account.id, folder.id),
+      oncontextmenu: (event) => openFolderMenu(event, account, folder),
+    }, [
+      folderIcon(folder),
+      el('div', { class: 'folder-name' }, folder.name),
+      el('div', { class: 'folder-right' }, [
+        el('span', { class: 'badge' + (folder.unread_count ? '' : ' zero') }, String(folder.unread_count)),
+        el('button', {
+          class: 'ghost folder-more',
+          title: '更多操作',
+          onclick: (event) => { event.stopPropagation(); openFolderMenu(event, account, folder); },
+        }, '⋯'),
+      ]),
+    ]);
+    container.append(row);
+    renderFolderTree(container, account, folder.id, depth + 1);
+  }
+}
+
+async function selectFolder(accountId, folderId) {
+  state.currentAccountId = accountId;
+  state.currentFolderId = folderId;
+  state.page = 1;
+  state.currentMessageId = null;
+  renderSidebar();
+  renderReader(null);
+  await loadMessages();
+}
+
+async function deleteAccount(account) {
+  if (!confirm(`删除账户 ${account.email_address}？其文件夹与邮件会一并删除。`)) return;
+  try {
+    await api(`/api/accounts/${account.id}`, { method: 'DELETE' });
+    toast('账户已删除');
+    await loadAccounts();
+    renderAccountsModal();
+  } catch (err) { toast(err.message, true); }
+}
+
+let folderMenu = null;
+
+function closeFolderMenu() {
+  if (folderMenu) {
+    folderMenu.remove();
+    folderMenu = null;
+  }
+}
+
+function openFolderMenu(event, account, folder) {
+  event.preventDefault();
+  event.stopPropagation();
+  closeFolderMenu();
+
+  const system = isSystemFolder(folder);
+  const menu = el('div', { class: 'context-menu' });
+  const addItem = (label, action, options = {}) => {
+    menu.append(el('button', {
+      class: options.danger ? 'danger' : '',
+      disabled: options.disabled ? '' : null,
+      title: options.title || null,
+      onclick: (event) => { event.stopPropagation(); closeFolderMenu(); action(); },
+    }, label));
+  };
+
+  addItem('新建子文件夹', () => openFolderDialog('create', account, folder.id));
+  addItem('重命名', () => openFolderDialog('rename', account, folder));
+  addItem('全部标记已读', () => markFolderRead(folder));
+  addItem('导出 .eml…', () => exportFolderEml(folder));
+  addItem('删除所有邮件', () => clearFolderMessages(folder), { danger: true });
+  addItem('删除', () => removeFolder(folder), {
+    danger: true,
+    disabled: system,
+    title: system ? '系统文件夹不能删除' : '',
+  });
+
+  document.body.append(menu);
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(6, Math.min(event.clientX, window.innerWidth - rect.width - 8))}px`;
+  menu.style.top = `${Math.max(6, Math.min(event.clientY, window.innerHeight - rect.height - 8))}px`;
+  folderMenu = menu;
+}
+
+document.addEventListener('click', () => closeFolderMenu());
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeFolderMenu(); });
+
+async function clearFolderMessages(folder) {
+  try {
+    const result = await api(`/api/folders/${folder.id}/messages`, { method: 'DELETE' });
+    toast(result.permanent
+      ? `已彻底删除「${folder.name}」中的 ${result.deleted} 封邮件（POP3 下次收取会重新下载）`
+      : `已把「${folder.name}」中的 ${result.deleted} 封邮件移入废件箱`);
+    state.currentMessageId = null;
+    renderReader(null);
+    await loadAccounts();
+    await loadMessages();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function markFolderRead(folder) {
+  try {
+    const result = await api(`/api/folders/${folder.id}/read`, { method: 'PUT', body: '{}' });
+    toast(`「${folder.name}」已全部标记为已读（${result.updated} 封）`);
+    await loadAccounts();
+    await loadMessages();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function removeFolder(folder) {
+  if (isSystemFolder(folder)) {
+    toast('系统文件夹不能删除', true);
+    return;
+  }
+  try {
+    await api(`/api/folders/${folder.id}?mode=cascade`, { method: 'DELETE' });
+    toast(`文件夹「${folder.name}」已删除`);
+    if (state.currentFolderId === folder.id) {
+      state.currentFolderId = null;
+      state.currentMessageId = null;
+      renderReader(null);
+    }
+    await loadAccounts();
+    await loadMessages();
+  } catch (err) { toast(err.message, true); }
+}
+
+function emlFileName(msg) {
+  const date = msg.date_sent ? new Date(msg.date_sent * 1000) : new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
+    + `-${pad(date.getHours())}${pad(date.getMinutes())}`;
+  const subject = (msg.subject || 'no-subject')
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+    .slice(0, 60);
+  return `${stamp}-${subject}-${msg.id}.eml`;
+}
+
+async function fetchAllFolderMessages(folderId) {
+  const pageSize = 200;
+  const all = [];
+  let page = 1;
+  for (;;) {
+    const data = await api(`/api/messages?folder_id=${folderId}&page=${page}&page_size=${pageSize}`);
+    all.push(...data.items);
+    if (!data.items.length || all.length >= data.total) break;
+    page += 1;
+  }
+  return all;
+}
+
+/// 把文件夹内所有邮件导出为 .eml（浏览器选择目录，逐个写入）
+async function exportFolderEml(folder) {
+  if (typeof window.showDirectoryPicker !== 'function') {
+    toast('当前浏览器不支持选择文件夹，请使用 Chrome / Edge', true);
+    return;
+  }
+  let dir;
+  try {
+    dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+  } catch (err) {
+    if (err.name !== 'AbortError') toast(err.message, true);
+    return;
+  }
+
+  try {
+    const messages = await fetchAllFolderMessages(folder.id);
+    if (!messages.length) {
+      toast('该文件夹没有邮件');
+      return;
+    }
+    let done = 0;
+    for (const message of messages) {
+      const response = await fetch(`/api/messages/${message.id}/raw`);
+      if (!response.ok) continue;
+      const blob = await response.blob();
+      const handle = await dir.getFileHandle(emlFileName(message), { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      done += 1;
+      if (done % 20 === 0) toast(`正在导出 ${done}/${messages.length}…`);
+    }
+    toast(`已导出 ${done} 封 .eml 到「${dir.name}」`);
+  } catch (err) {
+    toast(`导出失败：${err.message}`, true);
+  }
+}
+
+function openFolderDialog(mode, account, target) {
+  if (mode === 'create') {
+    state.folderAction = {
+      mode,
+      accountId: account.id,
+      parentId: typeof target === 'number' ? target : null,
+      folderId: null,
+    };
+    $('folder-modal-title').textContent = typeof target === 'number' ? '新建子文件夹' : '新建文件夹';
+    $('folder-name').value = '';
+  } else {
+    state.folderAction = {
+      mode: 'rename',
+      accountId: account.id,
+      parentId: null,
+      folderId: target.id,
+    };
+    $('folder-modal-title').textContent = '重命名文件夹';
+    $('folder-name').value = target.name;
+  }
+  openModal('modal-folder');
+  $('folder-name').focus();
+  $('folder-name').select();
+}
+
+// ---------------------------------------------------------------- 邮件列表
+
+async function loadMessages() {
+  if (!state.currentFolderId) { renderList(); return; }
+  const params = new URLSearchParams({
+    folder_id: state.currentFolderId,
+    page: state.page,
+    page_size: state.pageSize,
+  });
+  if (state.search) params.set('search', state.search);
+  try {
+    const page = await api(`/api/messages?${params}`);
+    state.total = page.total;
+    renderList(page.items);
+  } catch (err) { toast(err.message, true); }
+}
+
+function renderList(items = []) {
+  const list = $('list');
+  const footer = $('list-footer');
+  list.replaceChildren();
+  footer.replaceChildren();
+
+  if (!state.currentFolderId) {
+    list.append(el('div', { class: 'list-empty' }, '先选择一个文件夹'));
+    return;
+  }
+  if (!items.length) {
+    list.append(el('div', { class: 'list-empty' }, state.search ? '没有匹配的邮件' : '这个文件夹还没有邮件，试试「导入 .eml」。'));
+  }
+
+  for (const msg of items) {
+    const item = el('div', {
+      class: 'message-item' + (msg.is_read ? '' : ' unread') + (msg.id === state.currentMessageId ? ' active' : ''),
+      'data-id': String(msg.id),
+      onclick: () => openMessage(msg.id),
+      oncontextmenu: (event) => openMessageMenu(event, msg),
+    }, [
+      el('div', { class: 'message-top' }, [
+        el('div', { class: 'message-subject', title: msg.subject || '(无主题)' },
+          (msg.is_starred ? '★ ' : '') + (msg.subject || '(无主题)')),
+        el('div', { class: 'message-right' }, [
+          el('span', { class: 'message-date' }, fmtDate(msg.date_sent)),
+          el('button', {
+            class: 'ghost msg-more', title: '更多操作',
+            onclick: (event) => { event.stopPropagation(); openMessageMenu(event, msg); },
+          }, '⋯'),
+        ]),
+      ]),
+      el('div', { class: 'message-meta' }, [
+        el('span', {}, msg.from_name || msg.from_addr || '(未知发件人)'),
+        msg.has_attachments ? el('span', { title: '含附件' }, '📎') : null,
+      ]),
+      el('div', { class: 'message-snippet' }, `${fmtSize(msg.size_bytes)} · ${msg.message_id ? '' : ''}${msg.to_addrs.join(', ')}`),
+    ]);
+    list.append(item);
+  }
+
+  const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
+  footer.append(
+    el('span', {}, `共 ${state.total} 封 · 第 ${state.page}/${pages} 页`),
+    el('div', { style: 'margin-left:auto; display:flex; gap:6px; align-items:center' }, [
+      el('button', {
+        class: 'ghost', text: '上一页',
+        onclick: () => { if (state.page > 1) { state.page -= 1; loadMessages(); } },
+      }),
+      el('button', {
+        class: 'ghost', text: '下一页',
+        onclick: () => { if (state.page < pages) { state.page += 1; loadMessages(); } },
+      }),
+      el('select', {
+        onchange: (e) => { state.pageSize = Number(e.target.value); state.page = 1; loadMessages(); },
+      }, [25, 50, 100].map((n) => {
+        const option = el('option', { value: String(n) }, String(n));
+        if (n === state.pageSize) option.selected = true;
+        return option;
+      })),
+    ]),
+  );
+}
+
+// ---------------------------------------------------------------- 阅读器
+
+async function openMessage(id) {
+  try {
+    const detail = await api(`/api/messages/${id}`);
+    state.currentMessageId = id;
+    renderReader(detail);
+    for (const node of document.querySelectorAll('.message-item')) {
+      node.classList.toggle('active', Number(node.dataset.id) === id);
+    }
+
+    if (!detail.is_read) {
+      await api(`/api/messages/${id}/read`, { method: 'PUT', body: JSON.stringify({ value: true }) });
+      detail.is_read = true;
+      renderReader(detail);
+      const folder = (state.folders[state.currentAccountId] || []).find((f) => f.id === state.currentFolderId);
+      if (folder && folder.unread_count > 0) folder.unread_count -= 1;
+      renderSidebar();
+      loadMessages();
+    }
+  } catch (err) { toast(err.message, true); }
+}
+
+// ---------------------------------------------------------------- 附件预览
+
+// 超过 20MB 不提供预览，只给下载
+const PREVIEW_LIMIT = 20 * 1024 * 1024;
+
+function previewKind(contentType) {
+  const ct = (contentType || '').toLowerCase();
+  if (ct.startsWith('image/') && !ct.includes('svg')) return 'image';
+  if (ct === 'application/pdf') return 'pdf';
+  if (ct.startsWith('text/') && !ct.includes('html') && !ct.includes('xml')) return 'text';
+  if (ct.startsWith('audio/')) return 'audio';
+  if (ct.startsWith('video/')) return 'video';
+  return null;
+}
+
+function canPreview(att) {
+  return (att.size_bytes || 0) <= PREVIEW_LIMIT && Boolean(previewKind(att.content_type));
+}
+
+function attachmentUrl(detail, att, inline) {
+  return `/api/messages/${detail.id}/attachments/${att.id}` + (inline ? '?inline=1' : '');
+}
+
+async function openPreview(detail, att) {
+  const kind = previewKind(att.content_type);
+  if (!kind) return;
+  const name = att.filename || `附件 ${att.part_index + 1}`;
+  const inlineUrl = attachmentUrl(detail, att, true);
+
+  $('preview-title').textContent = name;
+  $('preview-meta').textContent = `${att.content_type || '未知类型'} · ${fmtSize(att.size_bytes)}`;
+  const download = $('preview-download');
+  download.href = attachmentUrl(detail, att, false);
+  download.setAttribute('download', name);
+
+  const body = $('preview-body');
+  if (kind === 'image') {
+    body.replaceChildren(el('img', { src: inlineUrl, alt: name }));
+  } else if (kind === 'pdf') {
+    body.replaceChildren(el('iframe', { src: inlineUrl, title: name }));
+  } else if (kind === 'audio') {
+    body.replaceChildren(el('audio', { src: inlineUrl, controls: '' }));
+  } else if (kind === 'video') {
+    body.replaceChildren(el('video', { src: inlineUrl, controls: '' }));
+  } else {
+    body.replaceChildren(el('div', { class: 'preview-hint' }, '加载中…'));
+    try {
+      const response = await fetch(inlineUrl);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const text = await response.text();
+      body.replaceChildren(el('pre', {}, text));
+    } catch (err) {
+      body.replaceChildren(el('div', { class: 'preview-hint' }, `预览失败：${err.message}`));
+    }
+  }
+  openModal('modal-preview');
+}
+
+function cidMap(detail) {
+  const map = new Map();
+  for (const att of detail.attachments || []) {
+    if (att.content_id) map.set(att.content_id, att.id);
+  }
+  return map;
+}
+
+function rewriteCids(html, detail) {
+  const map = cidMap(detail);
+  if (!map.size) return html;
+  return html.replace(/cid:([^"'\s)>]+)/gi, (whole, cid) => {
+    const key = decodeURIComponent(cid).replace(/^<|>$/g, '');
+    const attId = map.get(key);
+    return attId ? `/api/messages/${detail.id}/attachments/${attId}` : whole;
+  });
+}
+
+function renderReader(detail) {
+  const reader = $('reader');
+  reader.replaceChildren();
+
+  if (!detail) {
+    reader.append(el('div', { class: 'reader-empty' }, '选择一封邮件查看内容'));
+    return;
+  }
+
+  const meta = el('div', { class: 'reader-meta' }, [
+    el('div', {}, [el('b', {}, '发件人：'), `${detail.from_name ? detail.from_name + ' ' : ''}<${detail.from_addr || ''}>`]),
+    el('div', {}, [el('b', {}, '收件人：'), (detail.to_addrs || []).join(', ') || '-']),
+    detail.cc_addrs && detail.cc_addrs.length ? el('div', {}, [el('b', {}, '抄送：'), detail.cc_addrs.join(', ')]) : null,
+    el('div', {}, [el('b', {}, '时间：'),
+      detail.date_sent
+        ? fmtFullDate(detail.date_sent)
+        : `未知（接收于 ${fmtFullDate(detail.date_received)}）`]),
+    el('div', {}, [el('b', {}, '大小：'), `${fmtSize(detail.size_bytes)} · 来源：${detail.source}`]),
+  ]);
+
+  const children = [
+    el('div', { class: 'reader-head' }, el('h1', {}, detail.subject || '(无主题)')),
+    meta,
+  ];
+
+  if (detail.attachments && detail.attachments.length) {
+    const box = el('div', { class: 'attachments' }, el('h3', {}, `附件（${detail.attachments.length}）`));
+    for (const att of detail.attachments) {
+      const name = att.filename || `附件 ${att.part_index + 1}`;
+      const tooBig = (att.size_bytes || 0) > PREVIEW_LIMIT;
+      const previewable = canPreview(att);
+
+      const nameNode = previewable
+        ? el('a', {
+            href: '#',
+            title: '点击预览',
+            onclick: (event) => { event.preventDefault(); openPreview(detail, att); },
+          }, name)
+        : el('span', {}, name);
+
+      const actions = el('div', { class: 'attachment-actions' }, [
+        previewable
+          ? el('button', { class: 'ghost', text: '预览', onclick: () => openPreview(detail, att) })
+          : null,
+        el('a', {
+          class: 'ghost',
+          href: attachmentUrl(detail, att, false),
+          download: name,
+        }, '下载'),
+      ]);
+
+      box.append(el('div', { class: 'attachment-row' }, [
+        nameNode,
+        el('span', { class: 'attachment-meta' },
+          `${att.content_type || '未知类型'} · ${fmtSize(att.size_bytes)}` +
+          (tooBig ? ' · 超过 20MB，仅支持下载' : '')),
+        actions,
+      ]));
+    }
+    children.push(box);
+  }
+
+  if (detail.body_html && detail.body_html.trim()) {
+    // 沙箱 iframe：禁用脚本、默认不加载外链图片；cid 图片改走附件接口
+    const html = rewriteCids(detail.body_html, detail);
+    const doc = `<!doctype html><html><head><meta charset="utf-8">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: http://127.0.0.1:8765">
+      <style>body{font:14px/1.65 -apple-system,"Segoe UI","PingFang SC",sans-serif;margin:0;padding:12px;color:#1d2330}img{max-width:100%}</style>
+      </head><body>${html}</body></html>`;
+    const frame = el('iframe', { class: 'body-frame', sandbox: '', srcdoc: doc });
+    frame.addEventListener('load', () => {
+      try {
+        const height = frame.contentDocument?.documentElement?.scrollHeight;
+        if (height) frame.style.height = `${Math.max(420, height + 24)}px`;
+      } catch (_) { /* 跨源时忽略 */ }
+    });
+    children.push(frame);
+  } else {
+    children.push(el('pre', { class: 'body-text' }, detail.body_text || '(无正文)'));
+  }
+
+  reader.append(...children);
+  reader.scrollTop = 0;
+}
+
+let lastMenuPoint = { x: 0, y: 0 };
+
+function positionContextMenu(menu, x, y) {
+  document.body.append(menu);
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(6, Math.min(x, window.innerWidth - rect.width - 8));
+  const top = Math.max(6, Math.min(y, window.innerHeight - rect.height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function appendContextItem(menu, label, action, options = {}) {
+  menu.append(el('button', {
+    class: options.danger ? 'danger' : '',
+    disabled: options.disabled ? '' : null,
+    title: options.title || null,
+    onclick: (event) => { event.stopPropagation(); closeFolderMenu(); action(); },
+  }, label));
+}
+
+function isTrashMessage(message) {
+  const folders = state.folders[state.currentAccountId] || [];
+  const folder = folders.find((item) => item.id === message.folder_id);
+  return Boolean(folder && folder.type === 'trash');
+}
+
+function openMessageMenu(event, message) {
+  event.preventDefault();
+  event.stopPropagation();
+  lastMenuPoint = { x: event.clientX, y: event.clientY };
+  renderMessageMenu(message);
+}
+
+function renderMessageMenu(message) {
+  closeFolderMenu();
+  const menu = el('div', { class: 'context-menu' });
+  appendContextItem(menu, message.is_starred ? '取消标星' : '标星', () => toggleMessageStar(message));
+  appendContextItem(menu, message.is_read ? '标记为未读' : '标记为已读',
+    () => setMessageReadState(message, !message.is_read));
+  appendContextItem(menu, '移动到…', () => showMoveTargets(message));
+  appendContextItem(menu, '下载 .eml', () => window.open(`/api/messages/${message.id}/raw`, '_blank'));
+  const inTrash = isTrashMessage(message);
+  appendContextItem(
+    menu,
+    inTrash ? '彻底删除' : '删除（移入废件箱）',
+    () => deleteMessageById(message),
+    { danger: true },
+  );
+  positionContextMenu(menu, lastMenuPoint.x, lastMenuPoint.y);
+  folderMenu = menu;
+}
+
+function showMoveTargets(message) {
+  closeFolderMenu();
+  // 首页面要求：可移动到任意文件夹，仅排除当前所在文件夹
+  const targets = sortedFolders(state.currentAccountId).filter((folder) => folder.id !== message.folder_id);
+
+  const menu = el('div', { class: 'context-menu' });
+  appendContextItem(menu, '← 返回', () => renderMessageMenu(message));
+  if (!targets.length) {
+    appendContextItem(menu, '（没有其他文件夹）', () => {}, { disabled: true });
+  }
+  for (const folder of targets) {
+    appendContextItem(menu, folder.name, () => moveMessageTo(message, folder.id));
+  }
+  positionContextMenu(menu, lastMenuPoint.x, lastMenuPoint.y);
+  folderMenu = menu;
+}
+
+async function refreshCurrentMessage() {
+  if (!state.currentMessageId) return;
+  try {
+    renderReader(await api(`/api/messages/${state.currentMessageId}`));
+  } catch (_) { /* 邮件可能已被移动或删除 */ }
+}
+
+async function toggleMessageStar(message) {
+  try {
+    await api(`/api/messages/${message.id}/star`, {
+      method: 'PUT',
+      body: JSON.stringify({ value: !message.is_starred }),
+    });
+    message.is_starred = !message.is_starred;
+    toast(message.is_starred ? '已标星' : '已取消标星');
+    await loadMessages();
+    refreshCurrentMessage();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function setMessageReadState(message, value) {
+  try {
+    await api(`/api/messages/${message.id}/read`, {
+      method: 'PUT',
+      body: JSON.stringify({ value }),
+    });
+    message.is_read = value;
+    toast(value ? '已标记为已读' : '已标记为未读');
+    await loadAccounts();
+    await loadMessages();
+    refreshCurrentMessage();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function moveMessageTo(message, folderId) {
+  try {
+    await api(`/api/messages/${message.id}/move`, {
+      method: 'PUT',
+      body: JSON.stringify({ folder_id: folderId }),
+    });
+    toast('邮件已移动');
+    if (state.currentMessageId === message.id) {
+      state.currentMessageId = null;
+      renderReader(null);
+    }
+    await loadAccounts();
+    await loadMessages();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function deleteMessageById(message) {
+  try {
+    const result = await api(`/api/messages/${message.id}`, { method: 'DELETE' });
+    if (result.permanent) {
+      toast('已彻底删除；下次 POP3 收取会重新下载这封邮件');
+    } else {
+      toast('已移入废件箱');
+    }
+    if (state.currentMessageId === message.id) {
+      state.currentMessageId = null;
+      renderReader(null);
+    }
+    await loadAccounts();
+    await loadMessages();
+  } catch (err) { toast(err.message, true); }
+}
+
+// ---------------------------------------------------------------- 新建账户 / 文件夹
+
+$('btn-accounts').addEventListener('click', () => {
+  renderAccountsModal();
+  openModal('modal-accounts');
+});
+
+$('account-create').addEventListener('click', () => openAccountForm(null));
+
+function renderAccountsModal() {
+  const list = $('account-list');
+  list.replaceChildren();
+  if (!state.accounts.length) {
+    list.append(el('div', { class: 'hint' }, '还没有用户，点「新建用户」创建。'));
+    return;
+  }
+  for (const account of state.accounts) {
+    list.append(el('div', { class: 'account-row' }, [
+      el('div', { class: 'account-row-main' }, [
+        el('div', { class: 'account-row-name' }, account.display_name || account.email_address),
+        el('div', { class: 'account-row-meta' },
+          `${account.email_address} · ${account.protocol}` +
+          (account.has_password ? ' · 已保存密码' : ' · 未保存密码') +
+          (account.is_active ? '' : ' · 已停用')),
+      ]),
+      el('div', { class: 'account-row-actions' }, [
+        el('button', { class: 'ghost', text: '测试', onclick: () => testAccount(account) }),
+        el('button', { class: 'ghost', text: '编辑', onclick: () => openAccountForm(account) }),
+        el('button', { class: 'ghost danger', text: '删除', onclick: () => deleteAccount(account) }),
+      ]),
+    ]));
+  }
+}
+
+// 常见邮箱服务商预设：host / port / 是否隐式 SSL
+const MAIL_PRESETS = {
+  'qq.com': {
+    imap: ['imap.qq.com', 993, true],
+    pop3: ['pop.qq.com', 995, true],
+    smtp: ['smtp.qq.com', 465, true],
+  },
+  'foxmail.com': {
+    imap: ['imap.qq.com', 993, true],
+    pop3: ['pop.qq.com', 995, true],
+    smtp: ['smtp.qq.com', 465, true],
+  },
+  'vip.qq.com': {
+    imap: ['imap.qq.com', 993, true],
+    pop3: ['pop.qq.com', 995, true],
+    smtp: ['smtp.qq.com', 465, true],
+  },
+  '163.com': {
+    imap: ['imap.163.com', 993, true],
+    pop3: ['pop.163.com', 995, true],
+    smtp: ['smtp.163.com', 465, true],
+  },
+  '126.com': {
+    imap: ['imap.126.com', 993, true],
+    pop3: ['pop.126.com', 995, true],
+    smtp: ['smtp.126.com', 465, true],
+  },
+  'yeah.net': {
+    imap: ['imap.yeah.net', 993, true],
+    pop3: ['pop.yeah.net', 995, true],
+    smtp: ['smtp.yeah.net', 465, true],
+  },
+  'sina.com': {
+    imap: ['imap.sina.com', 993, true],
+    pop3: ['pop3.sina.com', 995, true],
+    smtp: ['smtp.sina.com', 465, true],
+  },
+  'gmail.com': {
+    imap: ['imap.gmail.com', 993, true],
+    pop3: ['pop.gmail.com', 995, true],
+    smtp: ['smtp.gmail.com', 465, true],
+  },
+  'outlook.com': {
+    imap: ['outlook.office365.com', 993, true],
+    pop3: ['outlook.office365.com', 995, true],
+    smtp: ['smtp-mail.outlook.com', 587, false],
+  },
+  'hotmail.com': {
+    imap: ['outlook.office365.com', 993, true],
+    pop3: ['outlook.office365.com', 995, true],
+    smtp: ['smtp-mail.outlook.com', 587, false],
+  },
+  'live.com': {
+    imap: ['outlook.office365.com', 993, true],
+    pop3: ['outlook.office365.com', 995, true],
+    smtp: ['smtp-mail.outlook.com', 587, false],
+  },
+  'exmail.qq.com': {
+    imap: ['imap.exmail.qq.com', 993, true],
+    pop3: ['pop.exmail.qq.com', 995, true],
+    smtp: ['smtp.exmail.qq.com', 465, true],
+  },
+};
+
+// 隐式 TLS（SSL）端口；其余（25/110/143/587）按明文/STARTTLS 处理
+const IMPLICIT_SSL_PORTS = new Set([465, 993, 995]);
+
+function inferSslFromPort(port) {
+  return IMPLICIT_SSL_PORTS.has(Number(port));
+}
+
+/// 根据邮箱域名 + 协议自动填充收/发服务器、端口与 SSL
+function applyMailPreset() {
+  const email = $('acc-email').value.trim().toLowerCase();
+  const domain = email.includes('@') ? email.split('@').pop() : '';
+  const protocol = $('acc-protocol').value;
+  const hint = $('acc-server-hint');
+  hint.textContent = '';
+
+  if (protocol === 'local') {
+    hint.textContent = '本地虚拟账户不需要服务器，仅用于导入 .eml。';
+    return;
+  }
+
+  const preset = MAIL_PRESETS[domain];
+  if (preset) {
+    const incoming = protocol === 'pop3' ? preset.pop3 : preset.imap;
+    if (incoming) {
+      $('acc-in-host').value = incoming[0];
+      $('acc-in-port').value = String(incoming[1]);
+      $('acc-in-ssl').checked = incoming[2];
+    }
+    if (preset.smtp) {
+      $('acc-out-host').value = preset.smtp[0];
+      $('acc-out-port').value = String(preset.smtp[1]);
+      $('acc-out-ssl').checked = preset.smtp[2];
+    }
+    const needsAuthCode = ['qq.com', 'foxmail.com', 'vip.qq.com', '163.com', '126.com', 'yeah.net'].includes(domain);
+    hint.textContent = needsAuthCode
+      ? '该邮箱需要在网页版开启 POP3/IMAP/SMTP 服务，并使用「授权码」而不是登录密码。'
+      : `已按 ${domain} 自动填充服务器与 SSL 设置。`;
+    return;
+  }
+
+  // 未知域名：仅在留空时给协议默认值
+  if (!$('acc-in-host').value || !$('acc-in-port').value) {
+    if (protocol === 'pop3') {
+      if (!$('acc-in-port').value) $('acc-in-port').value = '995';
+      if (!$('acc-in-ssl').checked) $('acc-in-ssl').checked = true;
+    } else {
+      if (!$('acc-in-port').value) $('acc-in-port').value = '993';
+      if (!$('acc-in-ssl').checked) $('acc-in-ssl').checked = true;
+    }
+  }
+  if (!$('acc-out-port').value) {
+    $('acc-out-port').value = '465';
+    $('acc-out-ssl').checked = true;
+  }
+  hint.textContent = '未识别的邮箱域名：已按协议填入常用端口，请核对服务器地址。';
+}
+
+let syncPollTimer = null;
+
+function hideSyncProgress() {
+  if (syncPollTimer) {
+    clearInterval(syncPollTimer);
+    syncPollTimer = null;
+  }
+  $('sync-progress').hidden = true;
+}
+
+function setSyncProgress(percent, text, title) {
+  const box = $('sync-progress');
+  box.hidden = false;
+  if (title) $('sync-progress-title').textContent = title;
+  $('sync-progress-fill').style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  $('sync-progress-text').textContent = text || '';
+}
+
+async function syncAccount(account) {
+  hideSyncProgress();
+  let task;
+  try {
+    task = await api(`/api/accounts/${account.id}/sync`, { method: 'POST', body: '{}' });
+  } catch (err) {
+    toast(err.message, true);
+    return;
+  }
+
+  setSyncProgress(0, '准备中…', `正在收取 ${account.email_address}`);
+  syncPollTimer = setInterval(async () => {
+    if (!task || !task.id) return;
+    try {
+      const current = await api(`/api/tasks/${task.id}`);
+      const total = current.total || 0;
+      const percent = total
+        ? Math.min(100, Math.round(((current.processed || 0) / total) * 100))
+        : 0;
+      $('sync-progress-fill').style.width = `${percent}%`;
+      $('sync-progress-text').textContent =
+        `已处理 ${current.processed}/${total || '?'} · 新增 ${current.success} · ` +
+        `跳过 ${current.skipped} · 失败 ${current.failed}`;
+
+      if (current.status === 'done' || current.status === 'failed') {
+        hideSyncProgress();
+        if (current.status === 'done') {
+          toast(`收取完成：新增 ${current.success} 封，跳过 ${current.skipped}，失败 ${current.failed}`);
+        } else {
+          const reason = (current.errors && current.errors[0]) || '未知错误';
+          toast(`收取失败：${reason}`, true);
+        }
+        await loadAccounts();
+        await loadMessages();
+      }
+    } catch (err) {
+      hideSyncProgress();
+      toast(err.message, true);
+    }
+  }, 700);
+}
+
+async function testAccount(account) {
+  toast('正在测试连接…');
+  try {
+    const result = await api(`/api/accounts/${account.id}/test`, { method: 'POST', body: '{}' });
+    const incoming = result.incoming || {};
+    const outgoing = result.outgoing || {};
+    const text = `收件：${incoming.ok ? '正常' : incoming.message} ；发件：${outgoing.ok ? '正常' : outgoing.message}`;
+    toast(text, !result.ok);
+  } catch (err) { toast(err.message, true); }
+}
+
+function openAccountForm(account) {
+  state.accountEdit = account || null;
+  $('acc-modal-title').textContent = account ? '编辑用户' : '新建用户';
+  $('acc-email').value = account ? account.email_address : '';
+  $('acc-name').value = (account && account.display_name) || '';
+  $('acc-protocol').value = (account && account.protocol) || 'local';
+  $('acc-username').value = (account && account.username) || '';
+  $('acc-in-host').value = (account && account.incoming_host) || '';
+  $('acc-in-port').value = account && account.incoming_port != null ? account.incoming_port : '';
+  $('acc-out-host').value = (account && account.outgoing_host) || '';
+  $('acc-out-port').value = account && account.outgoing_port != null ? account.outgoing_port : '';
+  $('acc-in-ssl').checked = account ? account.incoming_ssl !== false : true;
+  $('acc-out-ssl').checked = account ? account.outgoing_ssl !== false : true;
+  $('acc-server-hint').textContent = '';
+  $('acc-password').value = '';
+  $('acc-password').placeholder = account ? '留空表示不修改' : '保存在本地加密';
+  $('acc-password-hint').textContent = account ? '留空保留原密码，填写新值则覆盖。' : '';
+  closeModal('modal-accounts');
+  openModal('modal-account');
+}
+
+$('acc-submit').addEventListener('click', async () => {
+  const editing = state.accountEdit;
+  const payload = {
+    email_address: $('acc-email').value.trim(),
+    display_name: $('acc-name').value.trim() || null,
+    protocol: $('acc-protocol').value,
+    username: $('acc-username').value.trim() || null,
+    incoming_host: $('acc-in-host').value.trim() || null,
+    incoming_port: Number($('acc-in-port').value) || null,
+    incoming_ssl: $('acc-in-ssl').checked,
+    outgoing_host: $('acc-out-host').value.trim() || null,
+    outgoing_port: Number($('acc-out-port').value) || null,
+    outgoing_ssl: $('acc-out-ssl').checked,
+  };
+  const password = $('acc-password').value;
+  if (password) payload.password = password;
+  if (!payload.email_address) { toast('请填写邮箱地址', true); return; }
+
+  try {
+    if (editing) {
+      await api(`/api/accounts/${editing.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+      toast('用户已更新');
+    } else {
+      await api('/api/accounts', { method: 'POST', body: JSON.stringify(payload) });
+      toast('用户已创建');
+    }
+    closeModal('modal-account');
+    state.accountEdit = null;
+    await loadAccounts();
+    renderAccountsModal();
+    openModal('modal-accounts');
+  } catch (err) { toast(err.message, true); }
+});
+
+// 邮箱 / 协议变化时自动匹配服务器与 SSL；手改端口时同步 SSL
+$('acc-email').addEventListener('blur', applyMailPreset);
+$('acc-protocol').addEventListener('change', applyMailPreset);
+$('acc-in-port').addEventListener('change', () => {
+  $('acc-in-ssl').checked = inferSslFromPort($('acc-in-port').value);
+});
+$('acc-out-port').addEventListener('change', () => {
+  $('acc-out-ssl').checked = inferSslFromPort($('acc-out-port').value);
+});
+
+$('folder-submit').addEventListener('click', async () => {
+  const action = state.folderAction;
+  const name = $('folder-name').value.trim();
+  if (!action) return;
+  if (!name) { toast('请填写文件夹名称', true); return; }
+  try {
+    if (action.mode === 'rename') {
+      await api(`/api/folders/${action.folderId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ name }),
+      });
+      toast('文件夹已重命名');
+    } else {
+      await api('/api/folders', {
+        method: 'POST',
+        body: JSON.stringify({
+          account_id: action.accountId,
+          name,
+          type: 'custom',
+          parent_id: action.parentId,
+        }),
+      });
+      toast('文件夹已创建');
+    }
+    closeModal('modal-folder');
+    await loadAccounts();
+  } catch (err) { toast(err.message, true); }
+});
+
+$('folder-name').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') $('folder-submit').click();
+});
+
+// ---------------------------------------------------------------- 写邮件（整页写信，仿 QQ 邮箱）
+
+state.composeFiles = [];
+
+function openCompose() {
+  if (!state.accounts.length) {
+    toast('请先创建用户', true);
+    return;
+  }
+  const select = $('cmp-account');
+  select.replaceChildren();
+  for (const account of state.accounts) {
+    const option = el('option', { value: String(account.id) }, account.display_name || account.email_address);
+    if (account.id === state.currentAccountId) option.selected = true;
+    select.append(option);
+  }
+  for (const id of ['cmp-to', 'cmp-cc', 'cmp-bcc', 'cmp-subject', 'cmp-body']) {
+    $(id).value = '';
+  }
+  $('cmp-cc-row').hidden = true;
+  $('cmp-bcc-row').hidden = true;
+  $('cmp-status').textContent = '';
+  state.composeFiles = [];
+  renderComposeAttachments();
+
+  $('main-layout').classList.add('composing');
+  $('compose-view').hidden = false;
+  $('cmp-to').focus();
+}
+
+function closeCompose() {
+  $('main-layout').classList.remove('composing');
+  $('compose-view').hidden = true;
+  state.composeFiles = [];
+  $('cmp-status').textContent = '';
+}
+
+$('btn-compose').addEventListener('click', openCompose);
+$('cmp-close').addEventListener('click', closeCompose);
+
+$('cmp-cc-toggle').addEventListener('click', () => {
+  const rows = [$('cmp-cc-row'), $('cmp-bcc-row')];
+  const show = rows.some((row) => row.hidden);
+  for (const row of rows) row.hidden = !show;
+});
+
+$('cmp-discard').addEventListener('click', () => {
+  if (confirm('丢弃这封邮件？未保存的内容会丢失。')) closeCompose();
+});
+
+// ---------- 附件 ----------
+
+$('cmp-attach').addEventListener('click', () => $('cmp-file-input').click());
+
+$('cmp-file-input').addEventListener('change', (event) => {
+  for (const file of event.target.files || []) {
+    state.composeFiles.push(file);
+  }
+  event.target.value = '';
+  renderComposeAttachments();
+});
+
+function renderComposeAttachments() {
+  const box = $('cmp-attachments');
+  box.replaceChildren();
+  box.hidden = state.composeFiles.length === 0;
+  state.composeFiles.forEach((file, index) => {
+    box.append(el('div', { class: 'attachment-chip' }, [
+      el('span', {}, `${file.name}（${fmtSize(file.size)}）`),
+      el('button', {
+        type: 'button',
+        title: '移除',
+        onclick: () => {
+          state.composeFiles.splice(index, 1);
+          renderComposeAttachments();
+        },
+      }, '×'),
+    ]));
+  });
+}
+
+async function fileToBase64(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
+// ---------- 保存草稿 ----------
+
+$('cmp-draft').addEventListener('click', async () => {
+  const accountId = Number($('cmp-account').value);
+  if (!accountId) {
+    toast('请选择发件账户', true);
+    return;
+  }
+  const attachmentCount = state.composeFiles.length;
+
+  try {
+    $('cmp-status').textContent = attachmentCount ? '正在上传附件并保存…' : '正在保存…';
+    const attachments = [];
+    for (const file of state.composeFiles) {
+      attachments.push({
+        filename: file.name,
+        content_type: file.type || 'application/octet-stream',
+        data: await fileToBase64(file),
+      });
+    }
+
+    const result = await api('/api/messages/draft', {
+      method: 'POST',
+      body: JSON.stringify({
+        account_id: accountId,
+        to: $('cmp-to').value.trim(),
+        cc: $('cmp-cc').value.trim(),
+        bcc: $('cmp-bcc').value.trim(),
+        subject: $('cmp-subject').value.trim(),
+        body: $('cmp-body').value,
+        attachments,
+      }),
+    });
+
+    closeCompose();
+    toast(attachmentCount ? `草稿已保存（含 ${attachmentCount} 个附件）` : '已保存到草稿箱');
+    await loadAccounts();
+    selectFolder(accountId, result.folder_id);
+  } catch (err) {
+    $('cmp-status').textContent = '';
+    toast(err.message, true);
+  }
+});
+
+// 拖拽文件到写信区域即添加附件
+const composeView = $('compose-view');
+composeView.addEventListener('dragover', (event) => {
+  event.preventDefault();
+  composeView.classList.add('dragover');
+});
+composeView.addEventListener('dragleave', (event) => {
+  if (!composeView.contains(event.relatedTarget)) composeView.classList.remove('dragover');
+});
+composeView.addEventListener('drop', (event) => {
+  event.preventDefault();
+  composeView.classList.remove('dragover');
+  const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+  if (!files.length) return;
+  state.composeFiles.push(...files);
+  renderComposeAttachments();
+  toast(`已添加 ${files.length} 个附件`);
+});
+
+$('cmp-send').addEventListener('click', async () => {
+  const accountId = Number($('cmp-account').value);
+  if (!accountId) {
+    toast('请选择发件账户', true);
+    return;
+  }
+  if (!$('cmp-to').value.trim()) {
+    toast('请填写收件人', true);
+    return;
+  }
+  const attachmentCount = state.composeFiles.length;
+
+  try {
+    $('cmp-status').textContent = '正在发送…';
+    const attachments = [];
+    for (const file of state.composeFiles) {
+      attachments.push({
+        filename: file.name,
+        content_type: file.type || 'application/octet-stream',
+        data: await fileToBase64(file),
+      });
+    }
+
+    const result = await api('/api/messages/send', {
+      method: 'POST',
+      body: JSON.stringify({
+        account_id: accountId,
+        to: $('cmp-to').value.trim(),
+        cc: $('cmp-cc').value.trim(),
+        bcc: $('cmp-bcc').value.trim(),
+        subject: $('cmp-subject').value.trim(),
+        body: $('cmp-body').value,
+        attachments,
+      }),
+    });
+
+    closeCompose();
+    toast(attachmentCount
+      ? `已发送（含 ${attachmentCount} 个附件），副本已存入发件箱`
+      : '已发送，副本已存入发件箱');
+    await loadAccounts();
+    selectFolder(accountId, result.folder_id);
+  } catch (err) {
+    $('cmp-status').textContent = '';
+    toast(err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------- 导入
+
+$('set-import').addEventListener('click', () => {
+  if (!state.accounts.length) { toast('请先创建用户', true); return; }
+  fillImportTargets();
+  $('imp-progress').hidden = true;
+  closeModal('modal-settings');
+  openModal('modal-import');
+});
+
+function fillImportTargets() {
+  const accountSelect = $('imp-account');
+  accountSelect.replaceChildren();
+  for (const account of state.accounts) {
+    const option = el('option', { value: String(account.id) }, account.display_name || account.email_address);
+    if (account.id === state.currentAccountId) option.selected = true;
+    accountSelect.append(option);
+  }
+  fillImportFolders();
+  accountSelect.onchange = fillImportFolders;
+
+  state.pendingFiles = [];
+  $('pick-summary').textContent = '';
+  $('file-input').value = '';
+  $('dir-input').value = '';
+}
+
+function fillImportFolders() {
+  const accountId = Number($('imp-account').value);
+  const folderSelect = $('imp-folder');
+  folderSelect.replaceChildren();
+  for (const folder of state.folders[accountId] || []) {
+    const option = el('option', { value: String(folder.id) }, folder.name);
+    if (folder.id === state.currentFolderId) option.selected = true;
+    folderSelect.append(option);
+  }
+}
+
+$('pick-files').addEventListener('click', () => $('file-input').click());
+$('pick-dir').addEventListener('click', () => $('dir-input').click());
+
+function acceptPickedFiles(fileList) {
+  const all = Array.from(fileList || []);
+  const matched = all.filter((file) => /\.(eml|mail)$/i.test(file.name));
+  state.pendingFiles = matched;
+  const ignored = all.length - matched.length;
+  $('pick-summary').textContent = all.length
+    ? `已选择 ${matched.length} 个 .eml 文件${ignored ? `（已忽略 ${ignored} 个非 .eml）` : ''}`
+    : '';
+}
+
+$('file-input').addEventListener('change', (event) => acceptPickedFiles(event.target.files));
+$('dir-input').addEventListener('change', (event) => acceptPickedFiles(event.target.files));
+
+$('imp-submit').addEventListener('click', async () => {
+  const accountId = Number($('imp-account').value);
+  const folderId = Number($('imp-folder').value);
+  if (!accountId || !folderId) { toast('请选择账户和文件夹', true); return; }
+  if (!state.pendingFiles.length) { toast('请先选择 .eml 文件或文件夹', true); return; }
+
+  const form = new FormData();
+  form.append('account_id', String(accountId));
+  form.append('folder_id', String(folderId));
+  for (const file of state.pendingFiles) {
+    form.append('files', file, file.name);
+  }
+
+  $('imp-progress').hidden = false;
+  $('imp-progress-fill').style.width = '0%';
+  $('imp-progress-text').textContent = `正在上传 ${state.pendingFiles.length} 个文件…`;
+
+  try {
+    const response = await fetch('/api/import/upload', { method: 'POST', body: form });
+    if (!response.ok) {
+      let message = response.statusText;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch (_) { /* 非 JSON 错误体 */ }
+      throw new Error(message);
+    }
+    const task = await response.json();
+    state.importTaskId = task.id;
+    renderImportProgress(task);
+    startTaskPolling();
+  } catch (err) {
+    $('imp-progress').hidden = true;
+    toast(err.message, true);
+  }
+});
+
+function renderImportProgress(task) {
+  const total = Math.max(task.total || 0, 1);
+  const done = task.success + task.skipped + task.failed;
+  $('imp-progress-fill').style.width = `${Math.min(100, Math.round((done / total) * 100))}%`;
+  const parts = [`状态：${task.status}`];
+  if (task.total) parts.push(`共 ${task.total}`);
+  parts.push(`成功 ${task.success}`, `跳过 ${task.skipped}`, `失败 ${task.failed}`);
+  $('imp-progress-text').textContent = parts.join(' · ') +
+    (task.errors?.length ? `\n最近错误：${task.errors[task.errors.length - 1]}` : '');
+}
+
+function startTaskPolling() {
+  stopTaskPolling();
+  state.taskTimer = setInterval(async () => {
+    if (!state.importTaskId) return;
+    try {
+      const task = await api(`/api/tasks/${state.importTaskId}`);
+      renderImportProgress(task);
+      if (task.status === 'done' || task.status === 'failed') {
+        stopTaskPolling();
+        toast(
+          task.status === 'done'
+            ? `导入完成：成功 ${task.success}，跳过 ${task.skipped}，失败 ${task.failed}`
+            : '导入失败',
+          task.status !== 'done',
+        );
+        state.pendingFiles = [];
+        await loadAccounts();
+        await loadMessages();
+      }
+    } catch (err) {
+      stopTaskPolling();
+      toast(err.message, true);
+    }
+  }, 500);
+}
+
+function stopTaskPolling() {
+  if (state.taskTimer) { clearInterval(state.taskTimer); state.taskTimer = null; }
+}
+
+// ---------------------------------------------------------------- 导出
+
+function suggestedBackupName() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `wormail-backup-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.db`;
+}
+
+const BACKUP_TYPES = [{
+  description: 'SQLite 备份',
+  accept: { 'application/octet-stream': ['.db', '.sqlite', '.sqlite3'] },
+}];
+
+$('set-export').addEventListener('click', () => {
+  closeModal('modal-settings');
+  $('exp-mode').onchange = () => {
+    $('exp-tree').hidden = $('exp-mode').value !== 'selective';
+    if (!$('exp-tree').hidden) renderExportTree();
+  };
+  $('exp-tree').hidden = $('exp-mode').value !== 'selective';
+  renderExportTree();
+  $('exp-progress').hidden = true;
+  $('exp-progress-fill').style.width = '0%';
+  $('exp-progress-text').textContent = '';
+  openModal('modal-export');
+});
+
+function renderExportTree() {
+  const tree = $('exp-tree');
+  tree.replaceChildren();
+  for (const account of state.accounts) {
+    tree.append(el('div', { class: 'tree-account' }, [
+      el('label', { style: 'padding-left:0; font-weight:600' }, [
+        el('input', { type: 'checkbox', checked: true, 'data-account': String(account.id) }),
+        account.display_name || account.email_address,
+      ]),
+    ]));
+    for (const folder of sortedFolders(account.id)) {
+      tree.append(el('label', {}, [
+        el('input', { type: 'checkbox', 'data-folder': String(folder.id) }),
+        `${folder.name}（${folder.total_count}）`,
+      ]));
+    }
+  }
+}
+
+function collectExportSelection() {
+  if ($('exp-mode').value !== 'selective') return null;
+  const accountIds = [];
+  const folderIds = [];
+  for (const node of $('exp-tree').querySelectorAll('input[type=checkbox]')) {
+    if (!node.checked) continue;
+    if (node.dataset.account) accountIds.push(Number(node.dataset.account));
+    if (node.dataset.folder) folderIds.push(Number(node.dataset.folder));
+  }
+  return { account_ids: accountIds, folder_ids: folderIds };
+}
+
+function setExportProgress(percent, text) {
+  $('exp-progress').hidden = false;
+  $('exp-progress-fill').style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  $('exp-progress-text').textContent = text || '';
+}
+
+async function saveBlobTo(blob, handle, fallbackName) {
+  if (handle) {
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    return `已导出到 ${handle.name}`;
+  }
+  const url = URL.createObjectURL(blob);
+  const link = el('a', { href: url, download: fallbackName });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return '已导出（保存到浏览器下载目录）';
+}
+
+// 「选择保存位置并导出」：选位置与导出合在这一个按钮里
+$('exp-pick').addEventListener('click', async () => {
+  const selection = collectExportSelection();
+  if (selection && !selection.account_ids.length && !selection.folder_ids.length) {
+    toast('请至少选择一个文件夹', true);
+    return;
+  }
+  const fileName = suggestedBackupName();
+
+  let handle = null;
+  if (typeof window.showSaveFilePicker === 'function') {
+    try {
+      handle = await window.showSaveFilePicker({ suggestedName: fileName, types: BACKUP_TYPES });
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      handle = null;
+    }
+  }
+
+  try {
+    $('exp-progress').hidden = false;
+    setExportProgress(0, '正在导出…');
+
+    const response = await fetch('/api/export/snapshot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ selection }),
+    });
+    if (!response.ok) {
+      let message = response.statusText;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch (_) { /* 非 JSON 错误体 */ }
+      throw new Error(message);
+    }
+
+    const total = Number(response.headers.get('content-length') || 0);
+    let blob;
+    if (response.body && response.body.getReader) {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let received = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        const percent = total ? Math.min(99, Math.round((received / total) * 100)) : 0;
+        setExportProgress(percent, total
+          ? `正在导出… ${percent}%（${fmtSize(received)} / ${fmtSize(total)}）`
+          : `正在导出… ${fmtSize(received)}`);
+      }
+      blob = new Blob(chunks, { type: 'application/octet-stream' });
+    } else {
+      blob = await response.blob();
+    }
+
+    setExportProgress(100, '导出完成，正在写入文件…');
+    toast(await saveBlobTo(blob, handle, fileName));
+    setExportProgress(100, '导出完成');
+    closeModal('modal-export');
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------- 恢复备份
+
+let backupToken = null;
+
+$('set-backup').addEventListener('click', () => {
+  closeModal('modal-settings');
+  backupToken = null;
+  $('bak-file').textContent = '未选择';
+  $('bak-preview').hidden = true;
+  $('bak-input').value = '';
+  $('bak-advanced').checked = false;
+  $('bak-advanced-panel').hidden = true;
+  $('bak-mode').value = 'merge';
+  openModal('modal-backup');
+});
+
+$('bak-advanced').addEventListener('change', () => {
+  $('bak-advanced-panel').hidden = !$('bak-advanced').checked;
+});
+
+$('bak-pick').addEventListener('click', () => $('bak-input').click());
+
+$('bak-input').addEventListener('change', async (event) => {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+
+  backupToken = null;
+  $('bak-file').textContent = `${file.name}（${fmtSize(file.size)}）`;
+  $('bak-preview').hidden = false;
+  $('bak-preview').replaceChildren(el('div', { class: 'hint' }, '正在读取备份内容…'));
+
+  const form = new FormData();
+  form.append('file', file, file.name);
+  try {
+    const response = await fetch('/api/import/backup/inspect', { method: 'POST', body: form });
+    if (!response.ok) {
+      let message = response.statusText;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch (_) { /* 非 JSON 错误体 */ }
+      throw new Error(message);
+    }
+    const summary = await response.json();
+    backupToken = summary.token;
+    renderBackupPreview(summary);
+  } catch (err) {
+    $('bak-preview').replaceChildren(el('div', { class: 'hint' }, `无法读取备份：${err.message}`));
+  }
+});
+
+function renderBackupPreview(summary) {
+  const box = $('bak-preview');
+  const summaryLine = `账户 ${summary.account_count} 个 · 文件夹 ${summary.folder_count} 个 · ` +
+    `邮件 ${summary.message_count} 封 · 附件 ${summary.attachment_count} 个 · 文件 ${fmtSize(summary.size_bytes)}`;
+
+  const folders = summary.folders || [];
+  const byParent = new Map();
+  for (const folder of folders) {
+    const key = `${folder.account_id}:${folder.parent_id == null ? 'root' : folder.parent_id}`;
+    if (!byParent.has(key)) byParent.set(key, []);
+    byParent.get(key).push(folder);
+  }
+
+  const tree = el('div', { class: 'backup-tree' });
+  for (const account of summary.accounts || []) {
+    const group = el('div', { class: 'backup-account' }, [
+      el('div', { class: 'backup-account-name' },
+        `${account.display_name || account.email_address}（${account.protocol}）`),
+    ]);
+    const walk = (parentKey, depth) => {
+      for (const folder of byParent.get(`${account.id}:${parentKey}`) || []) {
+        group.append(el('div', {
+          class: 'backup-folder',
+          style: `padding-left:${10 + depth * 14}px`,
+        }, [
+          folderIcon(folder),
+          el('span', { class: 'backup-folder-name' }, folder.name),
+          el('span', { class: 'backup-folder-count' }, String(folder.message_count)),
+        ]));
+        walk(folder.id, depth + 1);
+      }
+    };
+    walk('root', 0);
+    tree.append(group);
+  }
+
+  box.replaceChildren(
+    el('h4', {}, '将恢复的内容'),
+    el('div', {}, summaryLine),
+    tree,
+  );
+}
+
+$('bak-submit').addEventListener('click', async () => {
+  const advanced = $('bak-advanced').checked;
+  const mode = advanced ? $('bak-mode').value : 'merge';
+
+  if (!backupToken) {
+    toast('请先选择备份文件', true);
+    return;
+  }
+  if (mode === 'replace' && !confirm('替换会清空当前数据库（现有数据全部丢失），确定继续？')) return;
+
+  try {
+    const result = await api('/api/import/backup/apply', {
+      method: 'POST',
+      body: JSON.stringify({ token: backupToken, mode }),
+    });
+    closeModal('modal-backup');
+    backupToken = null;
+
+    if (result.mode === 'merge') {
+      const report = result.report || {};
+      toast(`合并完成：新增账户 ${report.accounts_added}，文件夹 ${report.folders_added}，` +
+        `邮件 ${report.messages_added}，跳过重复 ${report.skipped_messages}；` +
+        '恢复的账户密码需重新填写（备份不含本机密钥）');
+    } else {
+      toast('已用备份替换当前数据库；账户密码需重新填写（备份不含本机密钥）');
+    }
+
+    state.currentAccountId = null;
+    state.currentFolderId = null;
+    state.currentMessageId = null;
+    renderReader(null);
+    await loadAccounts();
+    await loadMessages();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------- 搜索
+
+let searchTimer = null;
+$('search').addEventListener('input', (event) => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    state.search = event.target.value.trim();
+    state.page = 1;
+    loadMessages();
+  }, 300);
+});
+
+// ---------------------------------------------------------------- 设置 / 配色
+
+const THEMES = [
+  { id: 'light', label: '默认浅色', colors: ['#f6f7f9', '#ffffff', '#2f6fed'] },
+  { id: 'dark', label: '夜间', colors: ['#12161d', '#1a1f27', '#5b8cff'] },
+  { id: 'sepia', label: '暖阳', colors: ['#f5eee1', '#fbf6ec', '#b07b3d'] },
+  { id: 'mint', label: '薄荷', colors: ['#eaf5ef', '#ffffff', '#2f9e6f'] },
+  { id: 'rose', label: '玫瑰', colors: ['#fdf0f3', '#ffffff', '#d6537f'] },
+];
+
+function currentTheme() {
+  try {
+    const saved = localStorage.getItem('wormail.theme');
+    return THEMES.some((theme) => theme.id === saved) ? saved : 'light';
+  } catch (_) {
+    return 'light';
+  }
+}
+
+function applyTheme(themeId) {
+  const id = THEMES.some((theme) => theme.id === themeId) ? themeId : 'light';
+  document.documentElement.dataset.theme = id;
+  try { localStorage.setItem('wormail.theme', id); } catch (_) { /* 忽略 */ }
+}
+
+function renderThemeOptions(selected) {
+  const box = $('theme-options');
+  box.replaceChildren();
+  for (const theme of THEMES) {
+    const swatch = el('span', { class: 'theme-swatch' });
+    for (const color of theme.colors) {
+      const stripe = document.createElement('span');
+      stripe.style.background = color;
+      swatch.append(stripe);
+    }
+    box.append(el('button', {
+      type: 'button',
+      class: 'theme-option' + (theme.id === selected ? ' active' : ''),
+      onclick: () => { applyTheme(theme.id); renderThemeOptions(theme.id); },
+    }, [swatch, el('span', {}, theme.label)]));
+  }
+}
+
+$('btn-settings').addEventListener('click', async () => {
+  renderThemeOptions(currentTheme());
+  try {
+    const settings = await api('/api/settings');
+    const value = String(settings.pop3_interval_minutes || '0');
+    const allowed = ['0', '1', '5', '15', '30', '60'];
+    $('set-interval').value = allowed.includes(value) ? value : '0';
+  } catch (_) {
+    $('set-interval').value = '0';
+  }
+  openModal('modal-settings');
+});
+
+$('set-save').addEventListener('click', async () => {
+  try {
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ pop3_interval_minutes: $('set-interval').value }),
+    });
+    toast('设置已保存');
+    closeModal('modal-settings');
+  } catch (err) { toast(err.message, true); }
+});
+
+applyTheme(currentTheme());
+
+// ---------------------------------------------------------------- 启动
+
+loadAccounts().catch((err) => {
+  toast(`加载失败：${err.message}`, true);
+  $('sidebar-content').replaceChildren(el('div', { class: 'sidebar-empty' }, `加载失败：${err.message}`));
+});

@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wormail</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">wormail</div>
+    <input id="search" type="search" placeholder="搜索主题 / 发件人 / 正文…">
+    <div class="actions">
+      <button id="btn-settings">设置</button>
+      <button id="btn-accounts" class="primary">编辑用户</button>
+    </div>
+  </header>
+
+  <main class="layout" id="main-layout">
+    <aside id="sidebar" class="sidebar">
+      <button id="btn-compose" class="compose-btn">✎ 写邮件</button>
+      <div id="sidebar-content">
+        <div class="sidebar-empty">还没有用户，点击右上角「编辑用户」创建。</div>
+      </div>
+    </aside>
+
+    <section class="list-pane">
+      <div id="list" class="list"></div>
+      <div id="list-footer" class="list-footer"></div>
+    </section>
+
+    <section id="reader" class="reader">
+      <div class="reader-empty">选择一封邮件查看内容</div>
+    </section>
+    <!-- 写邮件（占满列表+阅读区域，左侧账户列保留） -->
+    <section id="compose-view" class="compose-view" hidden>
+      <div class="compose-head">
+        <span class="compose-title">写邮件</span>
+        <button id="cmp-close" type="button" class="ghost" title="关闭">×</button>
+      </div>
+      <div class="compose-fields">
+        <div class="compose-field">
+          <span class="compose-label">发件人</span>
+          <select id="cmp-account"></select>
+        </div>
+        <div class="compose-field">
+          <span class="compose-label">收件人</span>
+          <input id="cmp-to" placeholder="多个地址用逗号分隔">
+        </div>
+        <div class="compose-field" id="cmp-cc-row" hidden>
+          <span class="compose-label">抄送</span>
+          <input id="cmp-cc" placeholder="可选">
+        </div>
+        <div class="compose-field" id="cmp-bcc-row" hidden>
+          <span class="compose-label">密送</span>
+          <input id="cmp-bcc" placeholder="可选">
+        </div>
+        <div class="compose-field">
+          <span class="compose-label">主题</span>
+          <input id="cmp-subject" placeholder="邮件主题">
+        </div>
+      </div>
+      <div id="cmp-attachments" class="compose-attachments" hidden></div>
+      <textarea id="cmp-body" class="compose-body" placeholder="正文…"></textarea>
+      <div class="compose-footer">
+        <button id="cmp-send" type="button" class="primary">发送</button>
+        <button id="cmp-draft" type="button">保存草稿</button>
+        <button id="cmp-attach" type="button">添加附件</button>
+        <button id="cmp-cc-toggle" type="button" class="ghost">抄送 / 密送</button>
+        <span id="cmp-status" class="compose-status"></span>
+        <button id="cmp-discard" type="button" class="ghost">丢弃</button>
+      </div>
+      <input type="file" id="cmp-file-input" multiple hidden>
+    </section>
+
+  </main>
+
+  <!-- 用户管理弹窗 -->
+  <div class="modal-backdrop" id="modal-accounts" hidden>
+    <div class="modal wide">
+      <h2>用户管理</h2>
+      <div id="account-list" class="account-list"></div>
+      <div class="modal-actions">
+        <button data-close="modal-accounts">关闭</button>
+        <button class="primary" id="account-create">新建用户</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 账户弹窗 -->
+  <div class="modal-backdrop" id="modal-account" hidden>
+    <div class="modal">
+      <h2 id="acc-modal-title">新建用户</h2>
+      <div class="grid">
+        <label>邮箱地址<input id="acc-email" placeholder="you@example.com"></label>
+        <label>显示名<input id="acc-name" placeholder="可选"></label>
+        <label>协议
+          <select id="acc-protocol">
+            <option value="local">local（本地虚拟账户）</option>
+            <option value="imap">IMAP</option>
+            <option value="pop3">POP3</option>
+          </select>
+        </label>
+        <label>用户名<input id="acc-username" placeholder="通常同邮箱"></label>
+        <label>密码 / 授权码<input id="acc-password" type="password" placeholder="保存在本地加密"><span class="hint" id="acc-password-hint"></span></label>
+        <label>收件服务器<input id="acc-in-host" placeholder="imap.example.com"></label>
+        <label>收件端口<input id="acc-in-port" type="number" placeholder="993">
+          <span class="hint"><input type="checkbox" id="acc-in-ssl" checked> SSL/TLS</span>
+        </label>
+        <label>发件服务器<input id="acc-out-host" placeholder="smtp.example.com"></label>
+        <label>发件端口<input id="acc-out-port" type="number" placeholder="465">
+          <span class="hint"><input type="checkbox" id="acc-out-ssl" checked> SSL/TLS</span>
+        </label>
+      </div>
+      <div id="acc-server-hint" class="hint"></div>
+      <div class="modal-actions">
+        <button data-close="modal-account">取消</button>
+        <button class="primary" id="acc-submit">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 文件夹弹窗 -->
+  <div class="modal-backdrop" id="modal-folder" hidden>
+    <div class="modal">
+      <h2 id="folder-modal-title">新建文件夹</h2>
+      <label>名称<input id="folder-name" placeholder="例如：项目资料"></label>
+      <div class="modal-actions">
+        <button data-close="modal-folder">取消</button>
+        <button class="primary" id="folder-submit">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 导入弹窗 -->
+  <div class="modal-backdrop" id="modal-import" hidden>
+    <div class="modal wide">
+      <h2>导入邮件</h2>
+      <div class="grid">
+        <label>目标账户<select id="imp-account"></select></label>
+        <label>目标文件夹<select id="imp-folder"></select></label>
+        <div class="full pick-area">
+          <div class="pick-row">
+            <button id="pick-files" type="button">选择 .eml 文件</button>
+            <button id="pick-dir" type="button">选择文件夹</button>
+            <span id="pick-summary" class="hint"></span>
+          </div>
+          <div class="hint">可多选；选择文件夹时会导入其下所有 .eml（含子目录）</div>
+          <input type="file" id="file-input" accept=".eml,.mail" multiple hidden>
+          <input type="file" id="dir-input" webkitdirectory multiple hidden>
+        </div>
+      </div>
+      <div class="progress" id="imp-progress" hidden>
+        <div class="progress-bar"><div id="imp-progress-fill"></div></div>
+        <div id="imp-progress-text"></div>
+      </div>
+      <div class="modal-actions">
+        <button data-close="modal-import">关闭</button>
+        <button class="primary" id="imp-submit">开始导入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 导出弹窗 -->
+  <div class="modal-backdrop" id="modal-export" hidden>
+    <div class="modal wide">
+      <h2>导出</h2>
+      <div class="grid">
+        <label>导出范围
+          <select id="exp-mode">
+            <option value="full">全量快照</option>
+            <option value="selective">选择性导出</option>
+          </select>
+        </label>
+        <div class="full hint">勾选父文件夹会自动包含其子文件夹；选择性导出至少要选一个文件夹。</div>
+        <div class="full">
+          <div class="pick-row">
+            <button id="exp-pick" type="button" class="primary">选择保存位置并导出…</button>
+            <span id="exp-summary" class="hint">未选择（将保存到浏览器下载目录）</span>
+          </div>
+        </div>
+      </div>
+      <div id="exp-tree" class="tree" hidden></div>
+      <div id="exp-progress" class="progress" hidden>
+        <div class="progress-bar"><div id="exp-progress-fill"></div></div>
+        <div id="exp-progress-text"></div>
+      </div>
+      <div class="modal-actions">
+        <button data-close="modal-export">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 恢复备份弹窗 -->
+  <div class="modal-backdrop" id="modal-backup" hidden>
+    <div class="modal">
+      <h2>恢复备份</h2>
+      <div class="full pick-area">
+        <div class="pick-row">
+          <button id="bak-pick" type="button">选择备份文件…</button>
+          <span id="bak-file" class="hint">未选择</span>
+        </div>
+        <input type="file" id="bak-input" accept=".db,.sqlite,.sqlite3" hidden>
+      </div>
+      <div id="bak-preview" class="backup-preview" hidden></div>
+      <label class="hint"><input type="checkbox" id="bak-advanced"> 显示高级选项（危险操作）</label>
+      <div id="bak-advanced-panel" hidden>
+        <label>恢复方式
+          <select id="bak-mode">
+            <option value="merge">合并（默认，保留现有数据）</option>
+            <option value="replace">替换（清空当前库，回到备份状态）</option>
+          </select>
+        </label>
+        <div class="hint danger-hint">替换会丢弃当前全部数据。另外备份不含本机密钥，恢复后的账户密码需要重新填写。</div>
+      </div>
+      <div class="modal-actions">
+        <button data-close="modal-backup">取消</button>
+        <button class="primary" id="bak-submit">恢复</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 附件预览弹窗 -->
+  <div class="modal-backdrop" id="modal-preview" hidden>
+    <div class="modal preview-modal">
+      <div class="preview-head">
+        <h2 id="preview-title"></h2>
+        <span id="preview-meta" class="preview-meta"></span>
+      </div>
+      <div id="preview-body" class="preview-body"></div>
+      <div class="modal-actions">
+        <button data-close="modal-preview">关闭</button>
+        <a id="preview-download" class="button-link primary">下载</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设置弹窗 -->
+  <div class="modal-backdrop" id="modal-settings" hidden>
+    <div class="modal wide">
+      <h2>设置</h2>
+
+      <section class="settings-section">
+        <h3>数据</h3>
+        <div class="settings-actions">
+          <button id="set-import" type="button">导入 .eml</button>
+          <button id="set-export" type="button">导出备份</button>
+          <button id="set-backup" type="button">恢复备份</button>
+        </div>
+        <div class="hint">导入邮件、导出快照、从备份恢复都收在这里了。</div>
+      </section>
+
+      <section class="settings-section">
+        <h3>配色</h3>
+        <div id="theme-options" class="theme-options"></div>
+      </section>
+
+      <section class="settings-section">
+        <h3>定时收邮件</h3>
+        <label>自动收取间隔（POP3 / IMAP）
+          <select id="set-interval">
+            <option value="0">关闭（手动收取）</option>
+            <option value="1">每 1 分钟</option>
+            <option value="5">每 5 分钟</option>
+            <option value="15">每 15 分钟</option>
+            <option value="30">每 30 分钟</option>
+            <option value="60">每 60 分钟</option>
+          </select>
+        </label>
+        <div class="hint">作用于 POP3 / IMAP 账户；重复邮件会自动跳过。</div>
+      </section>
+
+      <div class="modal-actions">
+        <button data-close="modal-settings">取消</button>
+        <button class="primary" id="set-save">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="sync-progress" class="sync-progress" hidden>
+    <div id="sync-progress-title" class="sync-progress-title">正在收取邮件…</div>
+    <div class="progress-bar"><div id="sync-progress-fill"></div></div>
+    <div id="sync-progress-text" class="sync-progress-text"></div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

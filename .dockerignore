@@ -1,0 +1,9 @@
+.git
+target
+data
+*.db
+*.db-wal
+*.db-shm
+**/*.eml
+node_modules
+frontend/dist
