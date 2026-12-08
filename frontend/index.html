@@ -18,15 +18,34 @@
 
   <main class="layout" id="main-layout">
     <aside id="sidebar" class="sidebar">
-      <button id="btn-compose" class="compose-btn">✎ 写邮件</button>
-      <div id="sidebar-content">
-        <div class="sidebar-empty">还没有用户，点击右上角「编辑用户」创建。</div>
+      <div class="sidebar-fixed">
+        <button id="btn-compose" class="compose-btn">✎ 写邮件</button>
+        <div class="sidebar-tabs" role="tablist">
+          <button id="tab-accounts" class="sidebar-tab active" role="tab" title="账户与文件夹">账户</button>
+          <button id="tab-contacts" class="sidebar-tab" role="tab" title="通讯录">通讯录 <span id="contacts-count" class="contacts-count">0</span></button>
+        </div>
       </div>
+      <div class="sidebar-scroll">
+        <div id="sidebar-content" class="sidebar-page">
+          <div class="sidebar-empty">还没有用户，点击右上角「编辑用户」创建。</div>
+        </div>
+
+        <div id="contacts-panel" class="sidebar-page" hidden>
+          <div id="contact-groups" class="contact-groups"></div>
+          <div class="contacts-toolbar">
+            <input id="contacts-search" class="contacts-search" type="search" placeholder="搜索姓名 / 邮箱">
+            <button id="contact-add" class="ghost contacts-add" title="新建联系人">＋</button>
+          </div>
+          <div id="contacts-list" class="contacts-list"></div>
+        </div>
+      </div>
+      <div id="sidebar-resizer" class="column-resizer sidebar-resizer" title="拖动调整宽度，双击恢复默认"></div>
     </aside>
 
     <section class="list-pane">
       <div id="list" class="list"></div>
       <div id="list-footer" class="list-footer"></div>
+      <div id="list-resizer" class="column-resizer list-resizer" title="拖动调整列表宽度，双击恢复默认"></div>
     </section>
 
     <section id="reader" class="reader">
@@ -45,15 +64,15 @@
         </div>
         <div class="compose-field">
           <span class="compose-label">收件人</span>
-          <input id="cmp-to" placeholder="多个地址用逗号分隔">
+          <input id="cmp-to" placeholder="多个地址用逗号分隔" autocomplete="off">
         </div>
         <div class="compose-field" id="cmp-cc-row" hidden>
           <span class="compose-label">抄送</span>
-          <input id="cmp-cc" placeholder="可选">
+          <input id="cmp-cc" placeholder="可选" autocomplete="off">
         </div>
         <div class="compose-field" id="cmp-bcc-row" hidden>
           <span class="compose-label">密送</span>
-          <input id="cmp-bcc" placeholder="可选">
+          <input id="cmp-bcc" placeholder="可选" autocomplete="off">
         </div>
         <div class="compose-field">
           <span class="compose-label">主题</span>
@@ -128,6 +147,36 @@
       <div class="modal-actions">
         <button data-close="modal-folder">取消</button>
         <button class="primary" id="folder-submit">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 联系人弹窗 -->
+  <div class="modal-backdrop" id="modal-contact" hidden>
+    <div class="modal">
+      <h2 id="contact-modal-title">新建联系人</h2>
+      <div class="grid">
+        <label>显示名<input id="contact-name" placeholder="例如：张三"></label>
+        <label>邮箱地址<input id="contact-email" placeholder="name@example.com" autocomplete="off"></label>
+        <label class="full">分组<select id="contact-group"></select></label>
+      </div>
+      <div class="hint">不填显示名时，会自动从邮箱地址取一个名字（如 <code>zhang.san</code> → <code>zhang san</code>）。</div>
+      <div class="modal-actions">
+        <button data-close="modal-contact">取消</button>
+        <button class="primary" id="contact-submit">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通讯录分组弹窗 -->
+  <div class="modal-backdrop" id="modal-group" hidden>
+    <div class="modal">
+      <h2 id="group-modal-title">新建分组</h2>
+      <label>分组名称<input id="group-name" placeholder="例如：同事"></label>
+      <div class="hint">删除分组只会让组内联系人回到「未分组」，不会删除联系人。</div>
+      <div class="modal-actions">
+        <button data-close="modal-group">取消</button>
+        <button class="primary" id="group-submit">保存</button>
       </div>
     </div>
   </div>
@@ -253,6 +302,17 @@
       <section class="settings-section">
         <h3>配色</h3>
         <div id="theme-options" class="theme-options"></div>
+      </section>
+
+      <section class="settings-section">
+        <h3>通讯录</h3>
+        <label class="inline-check">
+          <input type="checkbox" id="set-contacts-auto"> 自动收集来信与发信的地址
+        </label>
+        <div class="hint">开启后，收到/发出的邮件会自动把对方加入通讯录；已手工改过的名字不会被覆盖。</div>
+        <div class="settings-actions">
+          <button id="set-contacts-backfill" type="button">从历史邮件补收联系人</button>
+        </div>
       </section>
 
       <section class="settings-section">

@@ -27,7 +27,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// 轻量迁移：为老库补上 folders.parent_id。
+/// 轻量迁移：为老库补上 folders.parent_id、contacts.group_id。
 fn migrate(conn: &Connection) -> Result<()> {
     let has_parent: i64 = conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('folders') WHERE name = 'parent_id'",
@@ -39,6 +39,18 @@ fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE folders ADD COLUMN parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE;",
         )?;
     }
+    let has_group: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('contacts') WHERE name = 'group_id'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_group == 0 {
+        conn.execute_batch(
+            "ALTER TABLE contacts ADD COLUMN group_id INTEGER REFERENCES contact_groups(id) ON DELETE SET NULL;",
+        )?;
+    }
+    // 索引必须等列存在后再建（老库执行 SCHEMA 时还没有 group_id）
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_contacts_group ON contacts(group_id);")?;
     Ok(())
 }
 

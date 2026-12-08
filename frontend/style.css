@@ -25,6 +25,22 @@
 
 * { box-sizing: border-box; }
 
+/* 滚动条：跟随主题配色 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--hover-border) transparent;
+}
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--hover-border);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--muted); background-clip: padding-box; }
+::-webkit-scrollbar-corner { background: transparent; }
+
 /* hidden 属性必须优先于组件自身的 display（否则弹窗关不掉） */
 [hidden] { display: none !important; }
 
@@ -80,26 +96,95 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 /* 三栏布局 */
 .layout {
   display: grid;
-  grid-template-columns: 240px 360px 1fr;
+  grid-template-columns: var(--sidebar-width, 240px) var(--list-width, 360px) 1fr;
   height: calc(100vh - 57px);
   overflow: hidden;
 }
 
 .sidebar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
   border-right: 1px solid var(--border);
   background: var(--panel);
-  overflow-y: auto;
   min-height: 0;
-  padding: 10px;
+  min-width: 0;
+  overflow: hidden;
 }
+/* 写信按钮 + 账户/通讯录分页：固定，不随内容滚动 */
+.sidebar-fixed {
+  flex-shrink: 0;
+  padding: 10px 10px 0;
+  background: var(--panel);
+}
+.sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px 10px 12px;
+}
+.sidebar-page { min-height: 0; }
 .sidebar-empty { color: var(--muted); font-size: 13px; padding: 12px 6px; }
 
 .compose-btn {
-  width: 100%; margin-bottom: 10px; padding: 8px 12px;
+  width: 100%; margin-bottom: 8px; padding: 8px 12px;
   font-weight: 600; text-align: center;
   border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
 }
 .compose-btn:hover { background: #dbe6fd; }
+
+.sidebar-tabs {
+  display: flex;
+  gap: 2px;
+  margin: 0 -10px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-tab {
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  margin-bottom: -1px;
+  padding: 8px 12px 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.sidebar-tab:hover { background: transparent; color: var(--text); border-bottom-color: transparent; }
+.sidebar-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+.sidebar-tab.active:hover { border-bottom-color: var(--accent); }
+
+/* 列宽拖拽条（左侧栏 / 邮件列表） */
+.column-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 60;
+}
+.column-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0; bottom: 0; right: 0;
+  width: 2px;
+  background: transparent;
+  transition: background .12s;
+}
+.column-resizer:hover::after,
+.column-resizer.dragging::after { background: var(--accent); }
+body.resizing { cursor: col-resize; user-select: none; }
+body.resizing iframe { pointer-events: none; }
 
 .compose-view {
   grid-column: 2 / -1;
@@ -159,10 +244,13 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 
 .account { margin-bottom: 14px; }
 .account-toggle {
-  width: 18px; height: 18px; padding: 0; line-height: 1;
-  border: none; background: transparent; color: var(--muted);
-  font-size: 11px; cursor: pointer; flex-shrink: 0;
+  width: 24px; height: 24px; padding: 0; line-height: 1;
+  display: flex; align-items: center; justify-content: center;
+  border: none; background: transparent; color: var(--text-soft);
+  font-size: 16px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+  border-radius: 5px;
 }
+.account-toggle:hover { background: var(--soft); color: var(--text); }
 .account-head {
   display: flex;
   align-items: center;
@@ -221,6 +309,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 
 /* 邮件列表 */
 .list-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
@@ -565,3 +654,151 @@ html[data-theme="rose"] {
 .theme-option.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .theme-swatch { width: 30px; height: 24px; border-radius: 5px; overflow: hidden; display: flex; border: 1px solid rgba(0,0,0,.08); }
 .theme-swatch span { flex: 1; }
+
+/* ---------------------------------------------------------------- 通讯录（左侧栏） */
+
+.contact-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 0 8px;
+}
+.group-chip {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--chip-bg);
+  color: var(--text-soft);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.group-chip:hover { border-color: var(--hover-border); background: var(--soft); }
+.group-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.group-chip.add {
+  border-style: dashed;
+  color: var(--muted);
+}
+.group-chip .group-count { opacity: .65; margin-left: 3px; }
+
+.contacts-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0 8px;
+}
+.contacts-add {
+  flex-shrink: 0;
+  font-size: 16px;
+  line-height: 1;
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--accent);
+}
+.contacts-count {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 0 6px;
+}
+.contacts-count.zero { display: none; }
+.contacts-search {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.contacts-list { display: grid; gap: 2px; }
+.contacts-empty { color: var(--muted); font-size: 12px; padding: 8px 6px; line-height: 1.6; }
+
+.contact-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text-soft);
+}
+.contact-row:hover { background: var(--soft); }
+.contact-avatar {
+  width: 24px; height: 24px; flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-transform: uppercase;
+}
+.contact-main { min-width: 0; flex: 1; }
+.contact-name {
+  font-size: 13px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.contact-email {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.contact-group-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--soft);
+  border-radius: 4px;
+  padding: 0 5px;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 写信自动补全下拉 */
+.suggest-box {
+  position: fixed;
+  z-index: 300;
+  min-width: 240px;
+  max-width: 420px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .16);
+}
+.suggest-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.suggest-item.active, .suggest-item:hover { background: var(--accent-soft); }
+.suggest-item .suggest-name { font-weight: 600; white-space: nowrap; }
+.suggest-item .suggest-mail {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.modal .inline-check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-soft); }
+.modal .inline-check input { width: auto; margin: 0; }

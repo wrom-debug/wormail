@@ -2,8 +2,8 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
 
 use crate::models::{
-    addrs_from_json, Account, AccountInput, Attachment, Folder, MessageDetail, MessagePage,
-    MessageQuery, MessageSummary, NewMessage,
+    addrs_from_json, Account, AccountInput, Attachment, Contact, ContactGroup, ContactGroupInput,
+    ContactInput, Folder, MessageDetail, MessagePage, MessageQuery, MessageSummary, NewMessage,
 };
 
 fn now() -> i64 {
@@ -377,7 +377,21 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<i64> {
             m.source,
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    // 自动收集通讯录：发件人 + 收件人（草稿不收集，设置里可关闭）
+    if !m.is_draft {
+        let mut recipients = addrs_from_json(Some(&m.to_addrs));
+        recipients.extend(addrs_from_json(Some(&m.cc_addrs)));
+        if let Err(err) = auto_collect_contacts(
+            conn,
+            m.from_addr.as_deref(),
+            m.from_name.as_deref(),
+            &recipients,
+        ) {
+            tracing::warn!("自动收集通讯录失败: {err}");
+        }
+    }
+    Ok(id)
 }
 
 pub fn insert_attachment(
@@ -842,4 +856,419 @@ pub fn pop3_existing_numbers(conn: &Connection, account_id: i64) -> Result<Vec<i
 pub fn require_folder(conn: &Connection, folder_id: i64) -> Result<Folder> {
     get_folder(conn, folder_id)?
         .ok_or_else(|| anyhow!("文件夹 {folder_id} 不存在"))
+}
+
+// ------------------------------- 通讯录 -------------------------------
+
+fn contact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
+    Ok(Contact {
+        id: row.get(0)?,
+        email: row.get(1)?,
+        name: row.get(2)?,
+        is_auto: row.get::<_, i64>(3)? != 0,
+        group_id: row.get(4)?,
+        group_name: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+/// 联系人查询公共片段（带分组名）。
+const CONTACT_SELECT: &str = "SELECT c.id, c.email, c.name, c.is_auto, c.group_id, g.name, \
+     c.created_at, c.updated_at FROM contacts c LEFT JOIN contact_groups g ON g.id = c.group_id";
+
+/// 把用户输入的「张三 <a@b.com>」拆成 (邮箱, 显示名)。
+pub fn split_contact_input(raw: &str) -> Option<(String, Option<String>)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let (Some(start), Some(end)) = (raw.find('<'), raw.rfind('>')) {
+        if end > start {
+            let email = raw[start + 1..end].trim().to_string();
+            let name = raw[..start].trim().trim_matches('"').trim().to_string();
+            if !email.is_empty() {
+                return Some((
+                    email,
+                    if name.is_empty() { None } else { Some(name) },
+                ));
+            }
+        }
+    }
+    let email = raw
+        .split_whitespace()
+        .find(|part| part.contains('@'))
+        .unwrap_or(raw)
+        .trim()
+        .to_string();
+    if email.is_empty() {
+        None
+    } else {
+        Some((email, None))
+    }
+}
+
+/// 没有显示名时，从邮箱本地部分猜一个名字：`zhang.san@x.com` → `zhang san`。
+pub fn guess_contact_name(email: &str) -> String {
+    let local = email.split('@').next().unwrap_or(email);
+    let cleaned: String = local
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let name = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        email.to_string()
+    } else {
+        name
+    }
+}
+
+fn escape_like(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+pub fn list_contacts(conn: &Connection, search: Option<&str>) -> Result<Vec<Contact>> {
+    let mut stmt;
+    let rows;
+    match search.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(term) => {
+            let pattern = format!("%{}%", escape_like(term));
+            stmt = conn.prepare(&format!(
+                "{CONTACT_SELECT} \
+                 WHERE c.email LIKE ?1 ESCAPE '\\' OR COALESCE(c.name,'') LIKE ?1 ESCAPE '\\' \
+                 ORDER BY COALESCE(NULLIF(TRIM(c.name),''), c.email) COLLATE NOCASE"
+            ))?;
+            rows = stmt.query_map(params![pattern], contact_from_row)?;
+        }
+        None => {
+            stmt = conn.prepare(&format!(
+                "{CONTACT_SELECT} \
+                 ORDER BY COALESCE(NULLIF(TRIM(c.name),''), c.email) COLLATE NOCASE"
+            ))?;
+            rows = stmt.query_map([], contact_from_row)?;
+        }
+    }
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// 写信时的自动补全：名字前缀 > 邮箱前缀 > 名字包含 > 邮箱包含。
+pub fn suggest_contacts(conn: &Connection, query: &str, limit: i64) -> Result<Vec<Contact>> {
+    let term = query.trim();
+    if term.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = limit.clamp(1, 50);
+    let prefix = format!("{}%", escape_like(term));
+    let contains = format!("%{}%", escape_like(term));
+    let mut stmt = conn.prepare(&format!(
+        "{CONTACT_SELECT} \
+         WHERE c.email LIKE ?2 ESCAPE '\\' OR COALESCE(c.name,'') LIKE ?2 ESCAPE '\\' \
+         ORDER BY CASE \
+             WHEN COALESCE(c.name,'') LIKE ?1 ESCAPE '\\' THEN 0 \
+             WHEN c.email LIKE ?1 ESCAPE '\\' THEN 1 \
+             WHEN COALESCE(c.name,'') LIKE ?2 ESCAPE '\\' THEN 2 \
+             ELSE 3 END, \
+             COALESCE(NULLIF(TRIM(c.name),''), c.email) COLLATE NOCASE \
+         LIMIT ?3"
+    ))?;
+    let rows = stmt.query_map(params![prefix, contains, limit], contact_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn get_contact(conn: &Connection, id: i64) -> Result<Option<Contact>> {
+    let mut stmt = conn.prepare(&format!("{CONTACT_SELECT} WHERE c.id = ?1"))?;
+    let mut rows = stmt.query_map([id], contact_from_row)?;
+    match rows.next() {
+        Some(row) => Ok(Some(row?)),
+        None => Ok(None),
+    }
+}
+
+fn contact_name_or_guess(email: &str, name: Option<&str>) -> String {
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => name.to_string(),
+        None => guess_contact_name(email),
+    }
+}
+
+fn contact_unique_error(email: &str, err: rusqlite::Error) -> anyhow::Error {
+    match err {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            anyhow!("通讯录里已经有 {email} 了")
+        }
+        other => anyhow!(other),
+    }
+}
+
+pub fn create_contact(conn: &Connection, input: &ContactInput) -> Result<Contact> {
+    let (email, name) = split_contact_input(&input.email)
+        .ok_or_else(|| anyhow!("邮箱地址不能为空"))?;
+    if !email.contains('@') {
+        return Err(anyhow!("邮箱地址格式不正确：{email}"));
+    }
+    let name = contact_name_or_guess(&email, name.as_deref().or(input.name.as_deref()));
+    let ts = now();
+    conn.execute(
+        "INSERT INTO contacts (email, name, is_auto, group_id, created_at, updated_at) \
+         VALUES (?1,?2,0,?3,?4,?4)",
+        params![email, name, input.group_id, ts],
+    )
+    .map_err(|e| contact_unique_error(&email, e))?;
+    let id = conn.last_insert_rowid();
+    get_contact(conn, id)?.ok_or_else(|| anyhow!("联系人创建后读取失败"))
+}
+
+pub fn update_contact(conn: &Connection, id: i64, input: &ContactInput) -> Result<Option<Contact>> {
+    let (email, inline_name) = split_contact_input(&input.email)
+        .ok_or_else(|| anyhow!("邮箱地址不能为空"))?;
+    if !email.contains('@') {
+        return Err(anyhow!("邮箱地址格式不正确：{email}"));
+    }
+    let name = contact_name_or_guess(&email, inline_name.as_deref().or(input.name.as_deref()));
+    let changed = conn
+        .execute(
+            "UPDATE contacts SET email = ?2, name = ?3, is_auto = 0, updated_at = ?4 WHERE id = ?1",
+            params![id, email, name, now()],
+        )
+        .map_err(|e| contact_unique_error(&email, e))?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_contact(conn, id)
+}
+
+/// 移动联系人到分组（`None` = 未分组）。
+pub fn set_contact_group(
+    conn: &Connection,
+    id: i64,
+    group_id: Option<i64>,
+) -> Result<Option<Contact>> {
+    let changed = conn.execute(
+        "UPDATE contacts SET group_id = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, group_id, now()],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_contact(conn, id)
+}
+
+pub fn delete_contact(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM contacts WHERE id = ?1", [id])? > 0)
+}
+
+// ------------------------------- 通讯录分组 -------------------------------
+
+fn contact_group_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContactGroup> {
+    Ok(ContactGroup {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        sort_order: row.get(2)?,
+        contact_count: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+pub fn list_contact_groups(conn: &Connection) -> Result<Vec<ContactGroup>> {
+    let mut stmt = conn.prepare(
+        "SELECT g.id, g.name, g.sort_order, COUNT(c.id) AS contact_count, g.created_at \
+         FROM contact_groups g LEFT JOIN contacts c ON c.group_id = g.id \
+         GROUP BY g.id, g.name, g.sort_order, g.created_at \
+         ORDER BY g.sort_order, g.name COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map([], contact_group_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn get_contact_group(conn: &Connection, id: i64) -> Result<Option<ContactGroup>> {
+    let mut stmt = conn.prepare(
+        "SELECT g.id, g.name, g.sort_order, COUNT(c.id), g.created_at \
+         FROM contact_groups g LEFT JOIN contacts c ON c.group_id = g.id \
+         WHERE g.id = ?1 GROUP BY g.id, g.name, g.sort_order, g.created_at",
+    )?;
+    let mut rows = stmt.query_map([id], contact_group_from_row)?;
+    match rows.next() {
+        Some(row) => Ok(Some(row?)),
+        None => Ok(None),
+    }
+}
+
+pub fn create_contact_group(conn: &Connection, input: &ContactGroupInput) -> Result<ContactGroup> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(anyhow!("分组名称不能为空"));
+    }
+    let sort_order = match input.sort_order {
+        Some(order) => order,
+        None => conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM contact_groups",
+            [],
+            |r| r.get(0),
+        )?,
+    };
+    conn.execute(
+        "INSERT INTO contact_groups (name, sort_order, created_at) VALUES (?1,?2,?3)",
+        params![name, sort_order, now()],
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            anyhow!("已经有同名分组「{name}」了")
+        }
+        other => anyhow!(other),
+    })?;
+    let id = conn.last_insert_rowid();
+    get_contact_group(conn, id)?.ok_or_else(|| anyhow!("分组创建后读取失败"))
+}
+
+pub fn rename_contact_group(
+    conn: &Connection,
+    id: i64,
+    input: &ContactGroupInput,
+) -> Result<Option<ContactGroup>> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(anyhow!("分组名称不能为空"));
+    }
+    let changed = conn
+        .execute(
+            "UPDATE contact_groups SET name = ?2 WHERE id = ?1",
+            params![id, name],
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                anyhow!("已经有同名分组「{name}」了")
+            }
+            other => anyhow!(other),
+        })?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_contact_group(conn, id)
+}
+
+/// 删除分组；组内联系人变成「未分组」（不会删除联系人）。
+pub fn delete_contact_group(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM contact_groups WHERE id = ?1", [id])? > 0)
+}
+
+// ------------------------------- 自动收集 -------------------------------
+
+/// 设置开关：缺省开启（老库、新库行为一致）。
+pub fn contacts_auto_collect_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'contacts_auto_collect'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    Ok(match value.as_deref() {
+        Some(v) => !matches!(v.trim(), "0" | "false" | "off" | "no"),
+        None => true,
+    })
+}
+
+fn upsert_auto_contact(conn: &Connection, email: &str, name: Option<&str>) -> Result<bool> {
+    // name 来自邮件头 = 可信，可覆盖之前从邮箱猜出来的名字；
+    // 用户手工改过的名字（is_auto = 0）永远不覆盖。
+    let trusted = name.map(str::trim).filter(|n| !n.is_empty()).is_some();
+    let name = contact_name_or_guess(email, name);
+    let ts = now();
+    let changed = conn.execute(
+        "INSERT INTO contacts (email, name, is_auto, created_at, updated_at) VALUES (?1,?2,1,?3,?3) \
+         ON CONFLICT(email) DO UPDATE SET \
+             name = CASE \
+                 WHEN contacts.is_auto = 0 THEN contacts.name \
+                 WHEN ?4 = 1 THEN excluded.name \
+                 ELSE COALESCE(NULLIF(TRIM(contacts.name),''), excluded.name) \
+             END, \
+             updated_at = excluded.updated_at",
+        params![email, name, ts, trusted as i64],
+    )?;
+    Ok(changed > 0)
+}
+
+/// 把一封邮件的发件人与收件人收进通讯录（可在设置里关闭）。
+///
+/// 规则：
+/// - 跳过本机账户自己的地址；
+/// - 已有联系人只补空名字，绝不覆盖用户改过的名字；
+/// - 草稿不收集。
+pub fn auto_collect_contacts(
+    conn: &Connection,
+    from_addr: Option<&str>,
+    from_name: Option<&str>,
+    recipients: &[String],
+) -> Result<usize> {
+    if !contacts_auto_collect_enabled(conn)? {
+        return Ok(0);
+    }
+    auto_collect_contacts_inner(conn, from_addr, from_name, recipients)
+}
+
+fn auto_collect_contacts_inner(
+    conn: &Connection,
+    from_addr: Option<&str>,
+    from_name: Option<&str>,
+    recipients: &[String],
+) -> Result<usize> {
+    let own: Vec<String> = list_accounts(conn)?
+        .into_iter()
+        .map(|a| a.email_address.to_lowercase())
+        .collect();
+
+    let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(addr) = from_addr {
+        if let Some((email, inline_name)) = split_contact_input(addr) {
+            candidates.push((email, from_name.map(str::to_string).or(inline_name)));
+        }
+    }
+    for raw in recipients {
+        if let Some((email, inline_name)) = split_contact_input(raw) {
+            candidates.push((email, inline_name));
+        }
+    }
+
+    let mut count = 0;
+    let mut seen: Vec<String> = Vec::new();
+    for (email, name) in candidates {
+        let key = email.to_lowercase();
+        if !email.contains('@') || own.contains(&key) || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        if upsert_auto_contact(conn, &email, name.as_deref())? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// 从 messages 表补收一次历史联系人（设置里打开自动收集后可选执行）。
+pub fn collect_contacts_from_history(conn: &Connection) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT from_addr, from_name, to_addrs, cc_addrs FROM messages \
+         WHERE is_draft = 0 AND is_deleted = 0 AND from_addr IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let from: Option<String> = row.get(0)?;
+        let from_name: Option<String> = row.get(1)?;
+        let to: Option<String> = row.get(2)?;
+        let cc: Option<String> = row.get(3)?;
+        Ok((from, from_name, to, cc))
+    })?;
+    let mut total = 0;
+    for row in rows {
+        let (from, from_name, to, cc) = row?;
+        let mut recipients = addrs_from_json(to.as_deref());
+        recipients.extend(addrs_from_json(cc.as_deref()));
+        total += auto_collect_contacts_inner(conn, from.as_deref(), from_name.as_deref(), &recipients)?;
+    }
+    Ok(total)
 }

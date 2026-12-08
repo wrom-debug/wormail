@@ -17,6 +17,11 @@ const state = {
   importTaskId: null,
   pendingFiles: [],
   taskTimer: null,
+  contacts: [],
+  contactGroups: [],
+  activeGroup: 'all',
+  contactEdit: null,
+  groupEdit: null,
 };
 
 async function api(path, options = {}) {
@@ -144,6 +149,8 @@ document.addEventListener('click', (event) => {
     if (event.target !== backdrop) continue;
     // 用户编辑/新建表单必须点「取消」或「确认」才关闭，避免误触丢失输入
     if (backdrop.id === 'modal-account') continue;
+    if (backdrop.id === 'modal-contact') continue;
+    if (backdrop.id === 'modal-group') continue;
     closeModal(backdrop.id);
   }
 });
@@ -655,6 +662,129 @@ function rewriteCids(html, detail) {
   });
 }
 
+// ---------- 回复 / 转发 ----------
+
+function addressOf(name, addr) {
+  const cleanName = String(name || '').trim();
+  const cleanAddr = String(addr || '').trim();
+  if (!cleanAddr) return '';
+  return cleanName && cleanName !== cleanAddr ? `${cleanName} <${cleanAddr}>` : cleanAddr;
+}
+
+function withSubjectPrefix(subject, prefix) {
+  const text = String(subject || '').trim();
+  if (!text) return `${prefix}: (无主题)`;
+  const pattern = new RegExp(`^${prefix}\\s*[:：]\\s*`, 'i');
+  return pattern.test(text) ? text : `${prefix}: ${text}`;
+}
+
+/// HTML 正文转纯文本（用 DOMParser 的惰性文档，不加载图片、不执行脚本）。
+function messagePlainBody(detail) {
+  if (detail.body_text && detail.body_text.trim()) return detail.body_text.trim();
+  if (detail.body_html && detail.body_html.trim()) {
+    try {
+      const doc = new DOMParser().parseFromString(detail.body_html, 'text/html');
+      doc.querySelectorAll('script, style, head').forEach((node) => node.remove());
+      doc.querySelectorAll('br').forEach((node) => node.replaceWith('\n'));
+      doc.querySelectorAll('p, div, tr, li').forEach((node) => node.append('\n'));
+      const text = (doc.body ? doc.body.textContent : '') || '';
+      return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+  return '';
+}
+
+function quoteOriginal(detail) {
+  const lines = [
+    '',
+    '------------------ 原始邮件 ------------------',
+    `发件人: ${detail.from_name ? detail.from_name + ' ' : ''}<${detail.from_addr || ''}>`,
+  ];
+  lines.push(`时间: ${detail.date_sent ? fmtFullDate(detail.date_sent) : fmtFullDate(detail.date_received) || '未知'}`);
+  lines.push(`收件人: ${(detail.to_addrs || []).join(', ') || '-'}`);
+  if (detail.cc_addrs && detail.cc_addrs.length) {
+    lines.push(`抄送: ${detail.cc_addrs.join(', ')}`);
+  }
+  lines.push(`主题: ${detail.subject || '(无主题)'}`);
+  lines.push('');
+  lines.push(messagePlainBody(detail));
+  return lines.join('\n');
+}
+
+/// 打开写信页并填入初始内容；`fields.cursor` 决定光标落在哪里。
+function openComposeWith(fields = {}) {
+  openCompose();
+  if (fields.accountId && state.accounts.some((account) => account.id === fields.accountId)) {
+    $('cmp-account').value = String(fields.accountId);
+  }
+  if (fields.to !== undefined) $('cmp-to').value = fields.to;
+  if (fields.cc) {
+    $('cmp-cc-row').hidden = false;
+    $('cmp-cc').value = fields.cc;
+  }
+  if (fields.subject !== undefined) $('cmp-subject').value = fields.subject;
+  if (fields.body) $('cmp-body').value = fields.body;
+
+  if (fields.cursor === 'body') {
+    const body = $('cmp-body');
+    body.focus();
+    body.setSelectionRange(0, 0);
+    body.scrollTop = 0;
+  } else if (fields.cursor === 'to') {
+    $('cmp-to').focus();
+  }
+}
+
+function replyToMessage(detail) {
+  const to = addressOf(detail.from_name, detail.from_addr);
+  if (!to) {
+    toast('这封邮件没有可回复的发件人地址', true);
+    return;
+  }
+  openComposeWith({
+    accountId: state.currentAccountId,
+    to: `${to}, `,
+    subject: withSubjectPrefix(detail.subject, 'Re'),
+    body: `\n\n${quoteOriginal(detail)}`,
+    cursor: 'body',
+  });
+  $('cmp-status').textContent = '';
+}
+
+async function forwardMessage(detail) {
+  openComposeWith({
+    accountId: state.currentAccountId,
+    subject: withSubjectPrefix(detail.subject, 'Fwd'),
+    body: `\n\n${quoteOriginal(detail)}`,
+    cursor: 'to',
+  });
+  $('cmp-status').textContent = '';
+
+  // 把原邮件的附件一并带上，作为新邮件的附件
+  const attachments = detail.attachments || [];
+  if (!attachments.length) return;
+  $('cmp-status').textContent = `正在读取 ${attachments.length} 个附件…`;
+  let added = 0;
+  for (const att of attachments) {
+    try {
+      const res = await fetch(attachmentUrl(detail, att, false));
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      const name = att.filename || `attachment-${att.part_index + 1}`;
+      state.composeFiles.push(new File([blob], name, {
+        type: att.content_type || blob.type || 'application/octet-stream',
+      }));
+      added += 1;
+    } catch (_) { /* 单个附件失败不影响其它 */ }
+  }
+  if ($('compose-view').hidden) return; // 用户已关闭写信页
+  renderComposeAttachments();
+  $('cmp-status').textContent = '';
+  if (added) toast(`已带上 ${added} 个原邮件附件`);
+}
+
 function renderReader(detail) {
   const reader = $('reader');
   reader.replaceChildren();
@@ -675,9 +805,15 @@ function renderReader(detail) {
     el('div', {}, [el('b', {}, '大小：'), `${fmtSize(detail.size_bytes)} · 来源：${detail.source}`]),
   ]);
 
+  const toolbar = el('div', { class: 'reader-toolbar' }, [
+    el('button', { class: 'primary', title: '回复发件人', onclick: () => replyToMessage(detail) }, '回复'),
+    el('button', { title: '转发这封邮件', onclick: () => forwardMessage(detail) }, '转发'),
+  ]);
+
   const children = [
     el('div', { class: 'reader-head' }, el('h1', {}, detail.subject || '(无主题)')),
     meta,
+    toolbar,
   ];
 
   if (detail.attachments && detail.attachments.length) {
@@ -1402,6 +1538,543 @@ $('cmp-send').addEventListener('click', async () => {
   }
 });
 
+// ---------------------------------------------------------------- 通讯录
+
+async function loadContacts() {
+  try {
+    const [contacts, groups] = await Promise.all([
+      api('/api/contacts'),
+      api('/api/contact-groups'),
+    ]);
+    state.contacts = contacts;
+    state.contactGroups = groups;
+  } catch (_) {
+    try { state.contacts = await api('/api/contacts'); } catch (_) { state.contacts = []; }
+    state.contactGroups = [];
+  }
+  // 当前分组被删掉时回到「全部」
+  if (state.activeGroup !== 'all' && state.activeGroup !== 'none'
+    && !state.contactGroups.some((group) => String(group.id) === String(state.activeGroup))) {
+    state.activeGroup = 'all';
+  }
+  renderContacts();
+}
+
+function contactMatches(contact, term) {
+  if (!term) return true;
+  const t = term.toLowerCase();
+  return String(contact.name || '').toLowerCase().includes(t)
+    || String(contact.email || '').toLowerCase().includes(t);
+}
+
+function contactLabel(contact) {
+  const name = String(contact.name || '').trim();
+  return name || contact.email;
+}
+
+function contactAddress(contact) {
+  const name = String(contact.name || '').trim();
+  return (name && name !== contact.email) ? `${name} <${contact.email}>` : contact.email;
+}
+
+function contactInActiveGroup(contact) {
+  if (state.activeGroup === 'all') return true;
+  if (state.activeGroup === 'none') return !contact.group_id;
+  return String(contact.group_id) === String(state.activeGroup);
+}
+
+function renderContactGroups() {
+  const box = $('contact-groups');
+  if (!box) return;
+  box.replaceChildren();
+  const ungrouped = state.contacts.filter((contact) => !contact.group_id).length;
+
+  const addChip = (key, label, count, options = {}) => {
+    const classes = ['group-chip'];
+    if (state.activeGroup === key) classes.push('active');
+    if (options.extra) classes.push(options.extra);
+    box.append(el('span', {
+      class: classes.join(' '),
+      title: options.title || label,
+      onclick: () => { state.activeGroup = key; renderContacts(); },
+      oncontextmenu: options.oncontextmenu || null,
+    }, [
+      label,
+      count == null ? null : el('span', { class: 'group-count' }, String(count)),
+    ]));
+  };
+
+  addChip('all', '全部', state.contacts.length, { title: '全部联系人' });
+  addChip('none', '未分组', ungrouped, { title: '没有分组的联系人' });
+  for (const group of state.contactGroups) {
+    addChip(String(group.id), group.name, group.contact_count, {
+      title: `${group.name}（右键可重命名/删除）`,
+      oncontextmenu: (event) => openGroupMenu(event, group),
+    });
+  }
+  box.append(el('span', {
+    class: 'group-chip add',
+    title: '新建分组',
+    onclick: () => openGroupDialog(null),
+  }, '＋ 分组'));
+
+  // 分页按钮上的联系人总数；为 0 时隐藏
+  const badge = $('contacts-count');
+  badge.textContent = String(state.contacts.length);
+  badge.classList.toggle('zero', state.contacts.length === 0);
+}
+
+function renderContacts() {
+  const list = $('contacts-list');
+  if (!list) return;
+  renderContactGroups();
+
+  const search = $('contacts-search');
+  const term = (search ? search.value : '').trim();
+  const items = state.contacts
+    .filter((contact) => contactInActiveGroup(contact) && contactMatches(contact, term));
+
+  list.replaceChildren();
+  if (!items.length) {
+    const empty = term
+      ? '没有匹配的联系人'
+      : (state.activeGroup === 'all'
+        ? '还没有联系人。收发邮件会自动收集，也可以点「＋」手动添加。'
+        : '这个分组里还没有联系人。');
+    list.append(el('div', { class: 'contacts-empty' }, empty));
+    return;
+  }
+
+  for (const contact of items) {
+    const label = contactLabel(contact);
+    list.append(el('div', {
+      class: 'contact-row',
+      title: `${label} <${contact.email}>（点击写信，右键更多操作）`,
+      onclick: () => composeToContact(contact),
+      oncontextmenu: (event) => openContactMenu(event, contact),
+    }, [
+      el('div', { class: 'contact-avatar' }, (label.trim()[0] || '?').toUpperCase()),
+      el('div', { class: 'contact-main' }, [
+        el('div', { class: 'contact-name' }, label),
+        el('div', { class: 'contact-email' }, contact.email),
+      ]),
+      contact.group_name
+        ? el('span', { class: 'contact-group-tag', title: `分组：${contact.group_name}` }, contact.group_name)
+        : null,
+    ]));
+  }
+}
+
+function composeToContact(contact) {
+  openCompose();
+  $('cmp-to').value = contactAddress(contact) + ', ';
+  $('cmp-subject').focus();
+}
+
+// ---------- 联系人右键菜单 ----------
+
+let contactMenuPoint = { x: 0, y: 0 };
+
+function openContactMenu(event, contact) {
+  event.preventDefault();
+  event.stopPropagation();
+  contactMenuPoint = { x: event.clientX, y: event.clientY };
+  renderContactMenu(contact);
+}
+
+function renderContactMenu(contact) {
+  closeFolderMenu();
+  const menu = el('div', { class: 'context-menu' });
+  appendContextItem(menu, '写邮件', () => composeToContact(contact));
+  appendContextItem(menu, '编辑', () => openContactDialog(contact));
+  appendContextItem(menu, '移动到分组…', () => renderContactGroupTargets(contact));
+  appendContextItem(menu, '删除', () => deleteContact(contact), { danger: true });
+  positionContextMenu(menu, contactMenuPoint.x, contactMenuPoint.y);
+  folderMenu = menu;
+}
+
+function renderContactGroupTargets(contact) {
+  closeFolderMenu();
+  const menu = el('div', { class: 'context-menu' });
+  appendContextItem(menu, '← 返回', () => renderContactMenu(contact));
+
+  const ungrouped = !contact.group_id;
+  appendContextItem(menu, (ungrouped ? '✓ ' : '') + '未分组',
+    () => moveContactToGroup(contact, null), { disabled: ungrouped });
+
+  if (!state.contactGroups.length) {
+    appendContextItem(menu, '（还没有分组）', () => {}, { disabled: true });
+  }
+  for (const group of state.contactGroups) {
+    const current = String(contact.group_id) === String(group.id);
+    appendContextItem(menu, (current ? '✓ ' : '') + group.name,
+      () => moveContactToGroup(contact, group.id), { disabled: current });
+  }
+  appendContextItem(menu, '新建分组…', () => openGroupDialog(null));
+
+  positionContextMenu(menu, contactMenuPoint.x, contactMenuPoint.y);
+  folderMenu = menu;
+}
+
+async function moveContactToGroup(contact, groupId) {
+  try {
+    await api(`/api/contacts/${contact.id}/group`, {
+      method: 'PUT',
+      body: JSON.stringify({ group_id: groupId }),
+    });
+    const group = state.contactGroups.find((item) => item.id === groupId);
+    toast(group ? `已移动到「${group.name}」` : '已移到「未分组」');
+    await loadContacts();
+  } catch (err) { toast(err.message, true); }
+}
+
+// ---------- 联系人 新建 / 编辑 / 删除 ----------
+
+function fillContactGroupSelect(selectedId) {
+  const select = $('contact-group');
+  select.replaceChildren();
+  select.append(el('option', { value: '' }, '未分组'));
+  for (const group of state.contactGroups) {
+    select.append(el('option', { value: String(group.id) }, group.name));
+  }
+  select.value = selectedId == null ? '' : String(selectedId);
+}
+
+function openContactDialog(contact = null) {
+  state.contactEdit = contact;
+  $('contact-modal-title').textContent = contact ? '编辑联系人' : '新建联系人';
+  $('contact-name').value = contact ? (contact.name || '') : '';
+  $('contact-email').value = contact ? contact.email : '';
+  const defaultGroup = contact
+    ? contact.group_id
+    : (state.activeGroup !== 'all' && state.activeGroup !== 'none' ? Number(state.activeGroup) : null);
+  fillContactGroupSelect(defaultGroup);
+  openModal('modal-contact');
+  setTimeout(() => $('contact-email').focus(), 0);
+}
+
+async function submitContact() {
+  const email = $('contact-email').value.trim();
+  const name = $('contact-name').value.trim();
+  const groupValue = $('contact-group').value;
+  const groupId = groupValue ? Number(groupValue) : null;
+  if (!email) {
+    toast('请填写邮箱地址', true);
+    $('contact-email').focus();
+    return;
+  }
+  try {
+    if (state.contactEdit) {
+      await api(`/api/contacts/${state.contactEdit.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ email, name }),
+      });
+      await api(`/api/contacts/${state.contactEdit.id}/group`, {
+        method: 'PUT',
+        body: JSON.stringify({ group_id: groupId }),
+      });
+      toast('联系人已更新');
+    } else {
+      await api('/api/contacts', {
+        method: 'POST',
+        body: JSON.stringify({ email, name, group_id: groupId }),
+      });
+      toast('联系人已添加');
+    }
+    closeModal('modal-contact');
+    await loadContacts();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function deleteContact(contact) {
+  const label = contactLabel(contact);
+  if (!confirm(`从通讯录删除「${label}」？不会影响已有邮件。`)) return;
+  try {
+    await api(`/api/contacts/${contact.id}`, { method: 'DELETE' });
+    toast('联系人已删除');
+    await loadContacts();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// ---------- 分组 新建 / 重命名 / 删除 ----------
+
+function openGroupDialog(group = null) {
+  state.groupEdit = group;
+  $('group-modal-title').textContent = group ? '重命名分组' : '新建分组';
+  $('group-name').value = group ? group.name : '';
+  openModal('modal-group');
+  setTimeout(() => $('group-name').focus(), 0);
+}
+
+async function submitGroup() {
+  const name = $('group-name').value.trim();
+  if (!name) {
+    toast('请填写分组名称', true);
+    $('group-name').focus();
+    return;
+  }
+  try {
+    if (state.groupEdit) {
+      await api(`/api/contact-groups/${state.groupEdit.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ name }),
+      });
+      toast('分组已重命名');
+    } else {
+      const created = await api('/api/contact-groups', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      });
+      state.activeGroup = String(created.id);
+      toast('分组已创建');
+    }
+    closeModal('modal-group');
+    await loadContacts();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function deleteGroup(group) {
+  if (!confirm(`删除分组「${group.name}」？组内 ${group.contact_count} 个联系人会回到「未分组」，不会被删除。`)) return;
+  try {
+    await api(`/api/contact-groups/${group.id}`, { method: 'DELETE' });
+    if (String(state.activeGroup) === String(group.id)) state.activeGroup = 'all';
+    toast('分组已删除');
+    await loadContacts();
+  } catch (err) { toast(err.message, true); }
+}
+
+function openGroupMenu(event, group) {
+  event.preventDefault();
+  event.stopPropagation();
+  closeFolderMenu();
+  const menu = el('div', { class: 'context-menu' });
+  appendContextItem(menu, '在此分组新建联系人', () => {
+    state.activeGroup = String(group.id);
+    renderContacts();
+    openContactDialog(null);
+  });
+  appendContextItem(menu, '重命名分组', () => openGroupDialog(group));
+  appendContextItem(menu, '删除分组', () => deleteGroup(group), { danger: true });
+  positionContextMenu(menu, event.clientX, event.clientY);
+  folderMenu = menu;
+}
+
+$('contact-add').addEventListener('click', () => openContactDialog(null));
+$('contact-submit').addEventListener('click', submitContact);
+$('contact-email').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') submitContact();
+});
+$('contacts-search').addEventListener('input', renderContacts);
+$('group-submit').addEventListener('click', submitGroup);
+$('group-name').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') submitGroup();
+});
+
+// 左侧栏分页：账户 / 通讯录
+function switchSidebarTab(tab) {
+  const showContacts = tab === 'contacts';
+  $('tab-accounts').classList.toggle('active', !showContacts);
+  $('tab-contacts').classList.toggle('active', showContacts);
+  $('sidebar-content').hidden = showContacts;
+  $('contacts-panel').hidden = !showContacts;
+  hideSuggest();
+  if (showContacts) {
+    renderContacts();
+    $('contacts-search').focus();
+  }
+}
+
+$('tab-accounts').addEventListener('click', () => switchSidebarTab('accounts'));
+$('tab-contacts').addEventListener('click', () => switchSidebarTab('contacts'));
+
+// 列宽拖拽（左侧栏 / 邮件列表），双击恢复默认
+function initColumnResize({ handleId, cssVar, storageKey, min, max, defaultValue }) {
+  const layout = $('main-layout');
+  const stored = Number(localStorage.getItem(storageKey));
+  let width = Number.isFinite(stored) && stored >= min && stored <= max ? stored : defaultValue;
+
+  const apply = (value) => {
+    width = value;
+    layout.style.setProperty(cssVar, `${Math.round(value)}px`);
+  };
+  const persist = () => {
+    try { localStorage.setItem(storageKey, String(Math.round(width))); } catch (_) { /* 忽略 */ }
+  };
+
+  apply(width);
+
+  const handle = $(handleId);
+  let startX = 0;
+  let startWidth = width;
+  let dragging = false;
+
+  handle.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    dragging = true;
+    startX = event.clientX;
+    startWidth = width;
+    handle.classList.add('dragging');
+    document.body.classList.add('resizing');
+  });
+
+  document.addEventListener('mousemove', (event) => {
+    if (!dragging) return;
+    event.preventDefault();
+    apply(Math.min(max, Math.max(min, startWidth + (event.clientX - startX))));
+    hideSuggest();
+  });
+
+  document.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove('dragging');
+    document.body.classList.remove('resizing');
+    persist();
+  });
+
+  handle.addEventListener('dblclick', () => {
+    apply(defaultValue);
+    persist();
+  });
+}
+
+initColumnResize({
+  handleId: 'sidebar-resizer',
+  cssVar: '--sidebar-width',
+  storageKey: 'wormail.sidebarWidth',
+  min: 180,
+  max: 620,
+  defaultValue: 240,
+});
+initColumnResize({
+  handleId: 'list-resizer',
+  cssVar: '--list-width',
+  storageKey: 'wormail.listWidth',
+  min: 240,
+  max: 760,
+  defaultValue: 360,
+});
+
+// 写信收件人自动补全（类似搜索引擎的输入推荐）
+let suggestBox = null;
+let suggestOwner = null;
+
+function hideSuggest() {
+  if (suggestBox) {
+    suggestBox.hidden = true;
+    suggestBox.replaceChildren();
+  }
+  suggestOwner = null;
+}
+
+function ensureSuggestBox() {
+  if (!suggestBox) {
+    suggestBox = el('div', { class: 'suggest-box', hidden: '' });
+    document.body.append(suggestBox);
+  }
+  return suggestBox;
+}
+
+function attachContactAutocomplete(input) {
+  const ac = { items: [], active: -1, timer: null };
+
+  const tokenStart = () => {
+    const value = input.value;
+    return Math.max(
+      value.lastIndexOf(','), value.lastIndexOf(';'),
+      value.lastIndexOf('，'), value.lastIndexOf('；'),
+    ) + 1;
+  };
+
+  const draw = () => {
+    const box = ensureSuggestBox();
+    box.replaceChildren();
+    ac.items.forEach((contact, index) => {
+      box.append(el('div', {
+        class: 'suggest-item' + (index === ac.active ? ' active' : ''),
+        onmousedown: (event) => { event.preventDefault(); choose(contact); },
+      }, [
+        el('span', { class: 'suggest-name' }, contactLabel(contact)),
+        el('span', { class: 'suggest-mail' }, contact.email),
+      ]));
+    });
+  };
+
+  const show = (items) => {
+    if (!items.length) { hideSuggest(); return; }
+    const box = ensureSuggestBox();
+    ac.items = items;
+    ac.active = 0;
+    suggestOwner = input;
+    const rect = input.getBoundingClientRect();
+    box.style.left = `${Math.round(rect.left)}px`;
+    box.style.top = `${Math.round(rect.bottom + 2)}px`;
+    box.style.width = `${Math.max(Math.round(rect.width), 240)}px`;
+    draw();
+    box.hidden = false;
+  };
+
+  const choose = (contact) => {
+    const start = tokenStart();
+    const before = input.value.slice(0, start).replace(/[\s,;，；]+$/, '');
+    input.value = (before ? before + ', ' : '') + contactAddress(contact) + ', ';
+    hideSuggest();
+    input.focus();
+  };
+
+  input.addEventListener('input', () => {
+    clearTimeout(ac.timer);
+    const start = tokenStart();
+    const term = input.value.slice(start).trim();
+    if (!term) { if (suggestOwner === input) hideSuggest(); return; }
+    ac.timer = setTimeout(async () => {
+      try {
+        const items = await api(`/api/contacts/suggest?q=${encodeURIComponent(term)}&limit=8`);
+        if (document.activeElement !== input) return;
+        if (input.value.slice(tokenStart()).trim() !== term) return;
+        show(items);
+      } catch (_) { /* 补全失败不打扰用户 */ }
+    }, 120);
+  });
+
+  input.addEventListener('keydown', (event) => {
+    if (!suggestBox || suggestBox.hidden || suggestOwner !== input) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      ac.active = Math.min(ac.active + 1, ac.items.length - 1);
+      draw();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      ac.active = Math.max(ac.active - 1, 0);
+      draw();
+    } else if (event.key === 'Enter' || event.key === 'Tab') {
+      if (ac.active >= 0 && ac.items[ac.active]) {
+        event.preventDefault();
+        choose(ac.items[ac.active]);
+      }
+    } else if (event.key === 'Escape') {
+      hideSuggest();
+    }
+  });
+
+  input.addEventListener('blur', () => setTimeout(() => {
+    if (suggestOwner === input) hideSuggest();
+  }, 150));
+}
+
+for (const id of ['cmp-to', 'cmp-cc', 'cmp-bcc']) {
+  attachContactAutocomplete($(id));
+}
+
+window.addEventListener('resize', hideSuggest);
+document.addEventListener('scroll', hideSuggest, true);
+
 // ---------------------------------------------------------------- 导入
 
 $('set-import').addEventListener('click', () => {
@@ -1875,17 +2548,31 @@ $('btn-settings').addEventListener('click', async () => {
     const value = String(settings.pop3_interval_minutes || '0');
     const allowed = ['0', '1', '5', '15', '30', '60'];
     $('set-interval').value = allowed.includes(value) ? value : '0';
+    const auto = String(settings.contacts_auto_collect ?? '1').trim().toLowerCase();
+    $('set-contacts-auto').checked = !['0', 'false', 'off', 'no'].includes(auto);
   } catch (_) {
     $('set-interval').value = '0';
+    $('set-contacts-auto').checked = true;
   }
   openModal('modal-settings');
+});
+
+$('set-contacts-backfill').addEventListener('click', async () => {
+  try {
+    const result = await api('/api/contacts/backfill', { method: 'POST' });
+    await loadContacts();
+    toast(`已从历史邮件补收 ${result.collected ?? 0} 个联系人`);
+  } catch (err) { toast(err.message, true); }
 });
 
 $('set-save').addEventListener('click', async () => {
   try {
     await api('/api/settings', {
       method: 'PUT',
-      body: JSON.stringify({ pop3_interval_minutes: $('set-interval').value }),
+      body: JSON.stringify({
+        pop3_interval_minutes: $('set-interval').value,
+        contacts_auto_collect: $('set-contacts-auto').checked ? '1' : '0',
+      }),
     });
     toast('设置已保存');
     closeModal('modal-settings');
@@ -1900,3 +2587,4 @@ loadAccounts().catch((err) => {
   toast(`加载失败：${err.message}`, true);
   $('sidebar-content').replaceChildren(el('div', { class: 'sidebar-empty' }, `加载失败：${err.message}`));
 });
+loadContacts();

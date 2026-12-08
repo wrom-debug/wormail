@@ -98,6 +98,25 @@ CREATE TABLE IF NOT EXISTS pop3_seen (
     PRIMARY KEY (account_id, uid)
 );
 
+CREATE TABLE IF NOT EXISTS contact_groups (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    sort_order      INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS contacts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    email           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name            TEXT,
+    -- 1 = 从收发邮件自动收集，0 = 用户手工创建/编辑过
+    is_auto         INTEGER NOT NULL DEFAULT 0,
+    group_id        INTEGER REFERENCES contact_groups(id) ON DELETE SET NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name);
+
 CREATE TABLE IF NOT EXISTS settings (
     key             TEXT PRIMARY KEY,
     value           TEXT

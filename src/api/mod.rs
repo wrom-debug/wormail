@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod contacts;
 pub mod error;
 pub mod folders;
 pub mod import_export;
@@ -61,6 +62,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/tasks/{id}", get(import_export::task_status))
         // 设置
         .route("/api/settings", get(settings::get_all).put(settings::put_all))
+        // 通讯录
+        .route("/api/contacts", get(contacts::list).post(contacts::create))
+        .route("/api/contacts/suggest", get(contacts::suggest))
+        .route("/api/contacts/backfill", post(contacts::backfill))
+        .route(
+            "/api/contacts/{id}",
+            put(contacts::update).delete(contacts::delete),
+        )
+        .route("/api/contacts/{id}/group", put(contacts::assign_group))
+        // 通讯录分组
+        .route(
+            "/api/contact-groups",
+            get(contacts::list_groups).post(contacts::create_group),
+        )
+        .route(
+            "/api/contact-groups/{id}",
+            put(contacts::rename_group).delete(contacts::delete_group),
+        )
         // 前端静态资源
         .fallback(static_assets::serve)
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))

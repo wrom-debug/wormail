@@ -1674,3 +1674,316 @@ async fn frontend_is_served() {
     let (status, _, _) = send_raw(&app, "/missing-file.js").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+// ---------------------------------------------------------------- 通讯录
+
+#[tokio::test]
+async fn contacts_crud_suggest_and_delete() {
+    let app = new_app();
+
+    // 手工新建（带显示名）
+    let (status, created) = send(
+        &app,
+        "POST",
+        "/api/contacts",
+        Some(json!({ "email": "Zhang.San@Example.com", "name": "张三" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "创建联系人失败: {created}");
+    assert_eq!(created["email"], "Zhang.San@Example.com");
+    assert_eq!(created["name"], "张三");
+    assert_eq!(created["is_auto"], false);
+    let id = created["id"].as_i64().unwrap();
+
+    // 邮箱重复（大小写不敏感）应拒绝
+    let (status, err) = send(
+        &app,
+        "POST",
+        "/api/contacts",
+        Some(json!({ "email": "zhang.san@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "重复邮箱未被拒绝: {err}");
+    assert!(err["error"].as_str().unwrap().contains("已经"));
+
+    // 不写名字时，从邮箱本地部分猜名字：li.si → li si
+    let (status, derived) = send(
+        &app,
+        "POST",
+        "/api/contacts",
+        Some(json!({ "email": "li.si@example.com" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{derived}");
+    assert_eq!(derived["name"], "li si");
+
+    // 列表 / 搜索
+    let (_, all) = send(&app, "GET", "/api/contacts", None).await;
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    let (_, filtered) = send(&app, "GET", "/api/contacts?search=li", None).await;
+    let filtered = filtered.as_array().unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["email"], "li.si@example.com");
+
+    // 自动补全：名字前缀优先
+    let (status, suggested) = send(&app, "GET", "/api/contacts/suggest?q=张", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let suggested = suggested.as_array().unwrap();
+    assert_eq!(suggested.len(), 1);
+    assert_eq!(suggested[0]["email"], "Zhang.San@Example.com");
+    let (_, none) = send(&app, "GET", "/api/contacts/suggest?q=不存在", None).await;
+    assert_eq!(none.as_array().unwrap().len(), 0);
+
+    // 修改
+    let (status, updated) = send(
+        &app,
+        "PUT",
+        &format!("/api/contacts/{id}"),
+        Some(json!({ "email": "zhangsan@example.com", "name": "张三丰" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "更新失败: {updated}");
+    assert_eq!(updated["name"], "张三丰");
+    assert_eq!(updated["email"], "zhangsan@example.com");
+
+    // 删除
+    let (status, _) = send(&app, "DELETE", &format!("/api/contacts/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, "DELETE", &format!("/api/contacts/{id}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, all) = send(&app, "GET", "/api/contacts", None).await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn contacts_auto_collected_from_import_and_respect_toggle() {
+    let app = new_app();
+    let account_id = create_account(&app, "me@local.test").await;
+    let folder_id = inbox_id(&app, account_id).await;
+
+    let files_dir = tempfile::tempdir().unwrap();
+    let f1 = write_eml(files_dir.path(), "01.eml", &simple_eml("来信", "正文", Some("contact-1@example.com")));
+
+    let (_, task) = send(
+        &app,
+        "POST",
+        "/api/import/files",
+        Some(json!({ "account_id": account_id, "folder_id": folder_id, "paths": [f1.display().to_string()] })),
+    )
+    .await;
+    let done = wait_task(&app, task["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "done", "{done}");
+
+    // simple_eml: From 张三 <zhangsan@example.com>, To lisi / wangwu
+    let (_, contacts) = send(&app, "GET", "/api/contacts", None).await;
+    let contacts = contacts.as_array().unwrap();
+    let emails: Vec<&str> = contacts.iter().map(|c| c["email"].as_str().unwrap()).collect();
+    assert!(emails.contains(&"zhangsan@example.com"), "未收集发件人: {emails:?}");
+    assert!(emails.contains(&"lisi@example.com"), "未收集收件人: {emails:?}");
+    assert!(emails.contains(&"wangwu@example.com"), "未收集收件人: {emails:?}");
+    // 自己的地址不应被收集
+    assert!(!emails.contains(&"me@local.test"), "不应收集本机账户地址: {emails:?}");
+    let sender = contacts.iter().find(|c| c["email"] == "zhangsan@example.com").unwrap();
+    assert_eq!(sender["name"], "张三");
+    assert_eq!(sender["is_auto"], true);
+    let rcpt = contacts.iter().find(|c| c["email"] == "lisi@example.com").unwrap();
+    assert_eq!(rcpt["name"], "lisi");
+
+    // 用户改过名字后，再收集不应覆盖
+    let (_, edited) = send(
+        &app,
+        "PUT",
+        &format!("/api/contacts/{}", sender["id"]),
+        Some(json!({ "email": "zhangsan@example.com", "name": "老张" })),
+    )
+    .await;
+    assert_eq!(edited["is_auto"], false);
+    let f2 = write_eml(
+        files_dir.path(),
+        "02.eml",
+        &simple_eml("再来一封", "正文", Some("contact-2@example.com")),
+    );
+    let (_, task) = send(
+        &app,
+        "POST",
+        "/api/import/files",
+        Some(json!({ "account_id": account_id, "folder_id": folder_id, "paths": [f2.display().to_string()] })),
+    )
+    .await;
+    wait_task(&app, task["id"].as_str().unwrap()).await;
+    let (_, contacts) = send(&app, "GET", "/api/contacts", None).await;
+    let sender = contacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["email"] == "zhangsan@example.com")
+        .unwrap()
+        .clone();
+    assert_eq!(sender["name"], "老张", "自动收集不应覆盖用户改过的名字");
+
+    // 但邮件头里的真实显示名应能替换掉之前从邮箱猜出来的名字
+    let mut renamed = simple_eml("李四来信", "正文", Some("contact-2b@example.com"));
+    renamed = String::from_utf8(renamed)
+        .unwrap()
+        .replace("From: 张三 <zhangsan@example.com>", "From: 李四 <lisi@example.com>")
+        .into_bytes();
+    let f2b = write_eml(files_dir.path(), "02b.eml", &renamed);
+    let (_, task) = send(
+        &app,
+        "POST",
+        "/api/import/files",
+        Some(json!({ "account_id": account_id, "folder_id": folder_id, "paths": [f2b.display().to_string()] })),
+    )
+    .await;
+    wait_task(&app, task["id"].as_str().unwrap()).await;
+    let (_, contacts) = send(&app, "GET", "/api/contacts", None).await;
+    let lisi = contacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["email"] == "lisi@example.com")
+        .unwrap()
+        .clone();
+    assert_eq!(lisi["name"], "李四", "可信显示名应覆盖自动猜出的名字");
+
+    // 关闭自动收集后，新地址不再入库
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/api/settings",
+        Some(json!({ "contacts_auto_collect": "0" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut eml = simple_eml("第三封", "正文", Some("contact-3@example.com"));
+    let text = String::from_utf8(eml).unwrap().replace("lisi@example.com, wangwu@example.com", "newbie@example.com");
+    eml = text.into_bytes();
+    let f3 = write_eml(files_dir.path(), "03.eml", &eml);
+    let (_, task) = send(
+        &app,
+        "POST",
+        "/api/import/files",
+        Some(json!({ "account_id": account_id, "folder_id": folder_id, "paths": [f3.display().to_string()] })),
+    )
+    .await;
+    wait_task(&app, task["id"].as_str().unwrap()).await;
+    let (_, contacts) = send(&app, "GET", "/api/contacts", None).await;
+    let emails: Vec<&str> = contacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["email"].as_str().unwrap())
+        .collect();
+    assert!(!emails.contains(&"newbie@example.com"), "关闭后不应再收集: {emails:?}");
+
+    // 打开后可通过 backfill 从历史邮件补收
+    send(&app, "PUT", "/api/settings", Some(json!({ "contacts_auto_collect": "1" }))).await;
+    let (status, result) = send(&app, "POST", "/api/contacts/backfill", None).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["collected"].as_i64().unwrap() > 0);
+    let (_, contacts) = send(&app, "GET", "/api/contacts", None).await;
+    let emails: Vec<&str> = contacts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["email"].as_str().unwrap())
+        .collect();
+    assert!(emails.contains(&"newbie@example.com"), "backfill 未补收: {emails:?}");
+}
+
+#[tokio::test]
+async fn contact_groups_crud_assign_and_delete_keeps_contacts() {
+    let app = new_app();
+
+    // 建两个分组
+    let (status, work) = send(&app, "POST", "/api/contact-groups", Some(json!({ "name": "同事" }))).await;
+    assert_eq!(status, StatusCode::OK, "创建分组失败: {work}");
+    let work_id = work["id"].as_i64().unwrap();
+    assert_eq!(work["contact_count"], 0);
+
+    let (_, family) = send(&app, "POST", "/api/contact-groups", Some(json!({ "name": "家人" }))).await;
+
+    // 重名（大小写/空格）应拒绝
+    let (status, err) = send(&app, "POST", "/api/contact-groups", Some(json!({ "name": " 同事 " }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err["error"].as_str().unwrap().contains("同名"));
+    let (status, _) = send(&app, "POST", "/api/contact-groups", Some(json!({ "name": "   " }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 新建联系人时直接指定分组
+    let (status, contact) = send(
+        &app,
+        "POST",
+        "/api/contacts",
+        Some(json!({ "email": "wang@example.com", "name": "小王", "group_id": work_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{contact}");
+    let contact_id = contact["id"].as_i64().unwrap();
+    assert_eq!(contact["group_id"], work_id);
+    assert_eq!(contact["group_name"], "同事");
+
+    // 再建一个未分组联系人，然后移动
+    let (_, other) = send(&app, "POST", "/api/contacts", Some(json!({ "email": "li@example.com" }))).await;
+    let other_id = other["id"].as_i64().unwrap();
+    assert!(other["group_id"].is_null());
+
+    let (status, moved) = send(
+        &app,
+        "PUT",
+        &format!("/api/contacts/{other_id}/group"),
+        Some(json!({ "group_id": family["id"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["group_name"], "家人");
+
+    // 分组计数
+    let (_, groups) = send(&app, "GET", "/api/contact-groups", None).await;
+    let groups = groups.as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    let work_group = groups.iter().find(|g| g["id"] == work_id).unwrap();
+    assert_eq!(work_group["contact_count"], 1);
+
+    // 重命名
+    let (status, renamed) = send(
+        &app,
+        "PUT",
+        &format!("/api/contact-groups/{work_id}"),
+        Some(json!({ "name": "同事与伙伴" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "同事与伙伴");
+
+    // 删除分组：联系人保留，变成未分组
+    let (status, _) = send(&app, "DELETE", &format!("/api/contact-groups/{work_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, contacts) = send(&app, "GET", "/api/contacts", None).await;
+    let contacts = contacts.as_array().unwrap();
+    assert_eq!(contacts.len(), 2, "删除分组不应删除联系人");
+    let wang = contacts.iter().find(|c| c["id"] == contact_id).unwrap();
+    assert!(wang["group_id"].is_null(), "分组删除后应变为未分组: {wang}");
+    assert!(wang["group_name"].is_null());
+
+    // 移回未分组
+    let (status, cleared) = send(
+        &app,
+        "PUT",
+        &format!("/api/contacts/{other_id}/group"),
+        Some(json!({ "group_id": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cleared["group_id"].is_null());
+
+    // 分组不存在时赋值应报错（外键约束）
+    let (status, _) = send(
+        &app,
+        "PUT",
+        &format!("/api/contacts/{other_id}/group"),
+        Some(json!({ "group_id": 999999 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

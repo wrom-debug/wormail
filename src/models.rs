@@ -202,6 +202,67 @@ pub struct NewMessage {
     pub source: String,
 }
 
+// ---------- 通讯录 ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Contact {
+    pub id: i64,
+    pub email: String,
+    pub name: Option<String>,
+    /// 是否由收发邮件自动收集（false = 用户手工创建或编辑过）
+    pub is_auto: bool,
+    pub group_id: Option<i64>,
+    pub group_name: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContactInput {
+    pub email: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// 仅新建时生效；移动已有联系人请用 `PUT /api/contacts/{id}/group`
+    #[serde(default)]
+    pub group_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContactGroup {
+    pub id: i64,
+    pub name: String,
+    pub sort_order: i64,
+    pub contact_count: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContactGroupInput {
+    pub name: String,
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AssignGroupInput {
+    #[serde(default)]
+    pub group_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContactQuery {
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SuggestQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
 // ---------- 任务 / 导入导出 ----------
 
 #[derive(Debug, Clone, Serialize, Default)]
