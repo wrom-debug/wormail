@@ -8,6 +8,7 @@
 </head>
 <body>
   <header class="topbar">
+    <button id="mobile-menu" class="ghost mobile-only" title="打开账户 / 文件夹" aria-label="打开账户 / 文件夹" hidden>☰</button>
     <div class="brand">wormail</div>
     <input id="search" type="search" placeholder="搜索主题 / 发件人 / 正文…">
     <div class="actions">
@@ -16,7 +17,7 @@
     </div>
   </header>
 
-  <main class="layout" id="main-layout">
+  <main class="layout" id="main-layout" data-mobile-view="accounts">
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-fixed">
         <button id="btn-compose" class="compose-btn">✎ 写邮件</button>
@@ -43,6 +44,11 @@
     </aside>
 
     <section class="list-pane">
+      <div class="mobile-bar" id="list-mobile-bar">
+        <button id="mobile-back-accounts" class="ghost" title="账户">‹ 账户</button>
+        <span id="mobile-folder-title" class="mobile-title"></span>
+        <button id="mobile-compose" class="ghost" title="写邮件">✎</button>
+      </div>
       <div id="list" class="list"></div>
       <div id="list-footer" class="list-footer"></div>
       <div id="list-resizer" class="column-resizer list-resizer" title="拖动调整列表宽度，双击恢复默认"></div>
@@ -147,6 +153,23 @@
       <div class="modal-actions">
         <button data-close="modal-folder">取消</button>
         <button class="primary" id="folder-submit">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 访问密码弹窗 -->
+  <div class="modal-backdrop" id="modal-password" hidden>
+    <div class="modal">
+      <h2 id="password-modal-title">设置访问密码</h2>
+      <div id="pw-old-row" hidden>
+        <label>当前密码<input id="auth-old" type="password" autocomplete="current-password"></label>
+      </div>
+      <label>新密码<input id="auth-new" type="password" autocomplete="new-password" placeholder="至少 6 位" minlength="6"></label>
+      <label>确认新密码<input id="auth-confirm" type="password" autocomplete="new-password" minlength="6"></label>
+      <div class="hint-block">设置后，手机 / 平板等设备访问时需要输入这个密码；密码只以哈希形式保存在本机。</div>
+      <div class="modal-actions">
+        <button data-close="modal-password">取消</button>
+        <button class="primary" id="auth-save">保存</button>
       </div>
     </div>
   </div>
@@ -275,6 +298,17 @@
       <h2>设置</h2>
 
       <section class="settings-section">
+        <h3>访问密码</h3>
+        <div id="set-auth-status" class="hint-block">正在读取…</div>
+        <div class="settings-actions">
+          <button id="set-auth-password" type="button">设置 / 修改访问密码</button>
+          <button id="set-auth-logout" type="button" hidden>退出登录</button>
+          <button id="set-auth-disable" type="button" class="danger" hidden>关闭密码保护</button>
+        </div>
+        <div id="set-auth-hint" class="hint-block"></div>
+      </section>
+
+      <section class="settings-section">
         <h3>数据</h3>
         <div class="settings-actions">
           <button id="set-import" type="button">导入 .eml</button>
@@ -296,6 +330,15 @@
       <section class="settings-section">
         <h3>配色</h3>
         <div id="theme-options" class="theme-options"></div>
+      </section>
+
+      <section class="settings-section">
+        <h3>邮件图片</h3>
+        <label class="inline-check">
+          <input type="checkbox" id="set-load-images"> 加载邮件中的外部图片
+        </label>
+        <div class="hint-block">默认拦截外部图片（防止追踪像素）；开启后发件人可能知道你已读过。
+          内联图片不受影响。修改后立即生效。</div>
       </section>
 
       <section class="settings-section">

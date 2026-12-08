@@ -166,6 +166,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 /* 列宽拖拽条（左侧栏 / 邮件列表） */
 .column-resizer {
   position: absolute;
+  touch-action: none; /* 触屏拖动时不要滚屏 */
   top: 0;
   right: 0;
   width: 8px;
@@ -184,6 +185,11 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
 .column-resizer:hover::after,
 .column-resizer.dragging::after { background: var(--accent); }
 body.resizing { cursor: col-resize; user-select: none; }
+/* 触屏设备上把拖拽热区加宽，手指更好按 */
+@media (pointer: coarse) {
+  .column-resizer { width: 18px; }
+  .column-resizer::after { width: 3px; }
+}
 body.resizing iframe { pointer-events: none; }
 
 .compose-view {
@@ -309,7 +315,7 @@ body.resizing iframe { pointer-events: none; }
 
 /* 右键/更多菜单 */
 .context-menu {
-  position: fixed; z-index: 200; min-width: 168px; padding: 4px;
+  position: fixed; z-index: 300; min-width: 168px; padding: 4px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
   box-shadow: 0 10px 28px rgba(16, 24, 40, .18);
 }
@@ -469,8 +475,10 @@ body.resizing iframe { pointer-events: none; }
   align-items: center;
   justify-content: center;
   padding: 24px;
-  z-index: 50;
+  z-index: 200;
 }
+#modal-password { z-index: 260; }
+
 .modal {
   background: var(--panel);
   border-radius: 12px;
@@ -541,14 +549,14 @@ body.resizing iframe { pointer-events: none; }
   border-radius: 8px;
   font-size: 13px;
   max-width: 420px;
-  z-index: 100;
+  z-index: 400;
   box-shadow: 0 10px 30px rgba(16, 24, 40, .28);
 }
 .toast.error { background: var(--danger); }
 
 /* 同步进度浮层 */
 .sync-progress {
-  position: fixed; left: 20px; bottom: 20px; z-index: 100;
+  position: fixed; left: 20px; bottom: 20px; z-index: 400;
   width: 300px; padding: 12px 14px;
   background: var(--panel); border: 1px solid var(--border);
   border-radius: 10px; box-shadow: 0 10px 30px rgba(16, 24, 40, .2);
@@ -849,3 +857,101 @@ html[data-theme="rose"] {
 }
 .key-alert:hover { opacity: .7; }
 .key-alert-icon { width: 100%; height: 100%; display: inline-flex; }
+
+/* ---------------------------------------------------------------- 移动端适配 */
+
+.mobile-only { display: none; }
+
+.mobile-bar {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex-shrink: 0;
+  min-height: 42px;
+}
+.mobile-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mobile-bar .ghost { font-size: 14px; padding: 4px 8px; }
+
+/* 触屏没有 hover：操作按钮常显 */
+@media (hover: none) {
+  .folder-more, .msg-more { opacity: 1; }
+}
+
+@media (max-width: 900px) {
+  .topbar { gap: 8px; padding: 8px 10px; }
+  .topbar .brand { display: none; }
+  #search { flex: 1; min-width: 0; max-width: none; }
+  #mobile-menu { display: inline-flex; }
+  .actions { margin-left: 0; gap: 6px; }
+  .actions button { padding: 7px 10px; }
+
+  .layout {
+    grid-template-columns: 1fr;
+    height: calc(100vh - 53px);
+    height: calc(100dvh - 53px);
+  }
+  .sidebar { border-right: none; }
+  .list-pane { border-right: none; }
+  .column-resizer { display: none; }
+
+  /* 一次只显示一个面板 */
+  .layout[data-mobile-view="accounts"] .list-pane,
+  .layout[data-mobile-view="accounts"] .reader { display: none; }
+  .layout[data-mobile-view="list"] .sidebar,
+  .layout[data-mobile-view="list"] .reader { display: none; }
+  .layout[data-mobile-view="reader"] .sidebar,
+  .layout[data-mobile-view="reader"] .list-pane { display: none; }
+
+  .mobile-bar { display: flex; }
+  .reader-mobile-bar {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    margin: -12px -14px 12px;
+    border-top: none;
+  }
+
+  .reader { padding: 12px 14px 16px; }
+  .reader-head h1 { font-size: 17px; }
+  .reader-toolbar { margin-bottom: 10px; }
+
+  .message-item { padding: 12px 14px; }
+
+  /* 写信：占满整屏，隐藏侧栏 */
+  .layout.composing .sidebar { display: none; }
+  .compose-view { grid-column: 1 / -1; }
+  .compose-footer { flex-wrap: wrap; row-gap: 6px; }
+  .compose-status { flex-basis: 100%; text-align: left; }
+
+  /* 弹窗与表单 */
+  .modal,
+  .modal.wide {
+    width: calc(100vw - 24px);
+    max-width: 640px;
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+  }
+  .grid { grid-template-columns: 1fr; }
+  .modal input, .modal select, .modal textarea,
+  .compose-field input, .compose-field select, .compose-body {
+    font-size: 16px; /* 避免 iOS 聚焦自动放大 */
+  }
+}
+
+/* 阅读器里的小提示（例如"外部图片已拦截"） */
+.reader-hint {
+  font-size: 12px;
+  color: var(--muted);
+  align-self: center;
+}

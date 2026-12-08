@@ -22,11 +22,51 @@ const state = {
   activeGroup: 'all',
   contactEdit: null,
   groupEdit: null,
+  auth: { enabled: false, authenticated: false, bind: '', loopback: true, cookie_secure: false },
+  mobileView: 'accounts',
+  currentDetail: null,
+  // 是否允许加载邮件里的外部图片（默认关闭，防追踪像素）
+  loadImages: (() => {
+    try { return localStorage.getItem('wormail.loadImages') === '1'; } catch (_) { return false; }
+  })(),
 };
+
+function setLoadImages(value) {
+  state.loadImages = Boolean(value);
+  try { localStorage.setItem('wormail.loadImages', state.loadImages ? '1' : '0'); } catch (_) { /* 忽略 */ }
+}
+
+function isMobileLayout() {
+  return window.matchMedia('(max-width: 900px)').matches;
+}
+
+function setMobileView(view) {
+  state.mobileView = view;
+  $('main-layout').dataset.mobileView = view;
+  // 已经在账户栏时不需要汉堡按钮
+  const menuButton = $('mobile-menu');
+  if (menuButton) menuButton.hidden = view === 'accounts';
+  if (view === 'reader') hideSuggest();
+}
+
+function currentFolderName() {
+  const folders = state.folders[state.currentAccountId] || [];
+  const folder = folders.find((item) => item.id === state.currentFolderId);
+  return folder ? folder.name : '';
+}
+
+function refreshMobileTitle() {
+  const title = $('mobile-folder-title');
+  if (title) title.textContent = currentFolderName();
+}
 
 async function api(path, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
   const res = await fetch(path, { ...options, headers });
+  if (res.status === 401) {
+    location.replace('/login');
+    throw new Error('未登录');
+  }
   if (!res.ok) {
     let message = res.statusText;
     try {
@@ -154,6 +194,7 @@ document.addEventListener('click', (event) => {
     if (backdrop.id === 'modal-account') continue;
     if (backdrop.id === 'modal-contact') continue;
     if (backdrop.id === 'modal-group') continue;
+    if (backdrop.id === 'modal-password') continue;
     closeModal(backdrop.id);
   }
 });
@@ -320,6 +361,8 @@ async function selectFolder(accountId, folderId) {
   state.currentMessageId = null;
   renderSidebar();
   renderReader(null);
+  refreshMobileTitle();
+  if (isMobileLayout()) setMobileView('list');
   await loadMessages();
 }
 
@@ -568,6 +611,7 @@ async function openMessage(id) {
     const detail = await api(`/api/messages/${id}`);
     state.currentMessageId = id;
     renderReader(detail);
+    if (isMobileLayout()) setMobileView('reader');
     for (const node of document.querySelectorAll('.message-item')) {
       node.classList.toggle('active', Number(node.dataset.id) === id);
     }
@@ -784,10 +828,20 @@ async function forwardMessage(detail) {
 }
 
 function renderReader(detail) {
+  state.currentDetail = detail || null;
   const reader = $('reader');
   reader.replaceChildren();
 
+  const backBar = el('div', { class: 'mobile-bar reader-mobile-bar' }, [
+    el('button', {
+      class: 'ghost',
+      title: '返回列表',
+      onclick: () => setMobileView('list'),
+    }, '‹ 列表'),
+  ]);
+
   if (!detail) {
+    reader.append(backBar);
     reader.append(el('div', { class: 'reader-empty' }, '选择一封邮件查看内容'));
     return;
   }
@@ -803,12 +857,22 @@ function renderReader(detail) {
     el('div', {}, [el('b', {}, '大小：'), `${fmtSize(detail.size_bytes)} · 来源：${detail.source}`]),
   ]);
 
+  const hasHtmlImages = Boolean(
+    detail.body_html && /<img[\s>]/i.test(detail.body_html),
+  );
   const toolbar = el('div', { class: 'reader-toolbar' }, [
     el('button', { class: 'primary', title: '回复发件人', onclick: () => replyToMessage(detail) }, '回复'),
     el('button', { title: '转发这封邮件', onclick: () => forwardMessage(detail) }, '转发'),
+    hasHtmlImages && !state.loadImages
+      ? el('span', {
+          class: 'reader-hint',
+          title: '可在「设置 → 邮件图片」里允许加载外部图片',
+        }, '外部图片已拦截（设置里可开启）')
+      : null,
   ]);
 
   const children = [
+    backBar,
     el('div', { class: 'reader-head' }, el('h1', {}, detail.subject || '(无主题)')),
     meta,
     toolbar,
@@ -852,13 +916,20 @@ function renderReader(detail) {
   }
 
   if (detail.body_html && detail.body_html.trim()) {
-    // 沙箱 iframe：禁用脚本、默认不加载外链图片；cid 图片改走附件接口
+    // 沙箱 iframe：禁用脚本；cid 图片改走附件接口（iframe 是 sandbox 不透明源，
+    //  CSP 里必须写明确的 origin，'self' 匹配不到）
     const html = rewriteCids(detail.body_html, detail);
+    const origin = location.origin;
+    const imgSrc = state.loadImages
+      ? `data: ${origin} http: https:`
+      : `data: ${origin}`;
     const doc = `<!doctype html><html><head><meta charset="utf-8">
-      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: http://127.0.0.1:8765">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrc}">
       <style>body{font:14px/1.65 -apple-system,"Segoe UI","PingFang SC",sans-serif;margin:0;padding:12px;color:#1d2330}img{max-width:100%}</style>
       </head><body>${html}</body></html>`;
-    const frame = el('iframe', { class: 'body-frame', sandbox: '', srcdoc: doc });
+    // allow-same-origin：正文里的 cid 图片是走 /api 鉴权接口的，Opaque 源不会带 Cookie，
+    // 图片会 401/跳登录。脚本仍然被禁用（没有 allow-scripts），安全性不变。
+    const frame = el('iframe', { class: 'body-frame', sandbox: 'allow-same-origin', srcdoc: doc });
     frame.addEventListener('load', () => {
       try {
         const height = frame.contentDocument?.documentElement?.scrollHeight;
@@ -1395,6 +1466,7 @@ function openCompose() {
 function closeCompose() {
   $('main-layout').classList.remove('composing');
   $('compose-view').hidden = true;
+  if (isMobileLayout()) setMobileView('list');
   state.composeFiles = [];
   $('cmp-status').textContent = '';
 }
@@ -1939,30 +2011,43 @@ function initColumnResize({ handleId, cssVar, storageKey, min, max, defaultValue
   let startX = 0;
   let startWidth = width;
   let dragging = false;
+  let pointerId = null;
 
-  handle.addEventListener('mousedown', (event) => {
+  const finish = () => {
+    if (!dragging) return;
+    dragging = false;
+    if (pointerId !== null) {
+      try { handle.releasePointerCapture(pointerId); } catch (_) { /* 忽略 */ }
+      pointerId = null;
+    }
+    handle.classList.remove('dragging');
+    document.body.classList.remove('resizing');
+    persist();
+  };
+
+  // Pointer Events：鼠标 / 触屏 / 触控笔通用
+  handle.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
     event.preventDefault();
     dragging = true;
     startX = event.clientX;
     startWidth = width;
+    pointerId = event.pointerId;
+    try { handle.setPointerCapture(event.pointerId); } catch (_) { /* 忽略 */ }
     handle.classList.add('dragging');
     document.body.classList.add('resizing');
   });
 
-  document.addEventListener('mousemove', (event) => {
+  handle.addEventListener('pointermove', (event) => {
     if (!dragging) return;
     event.preventDefault();
     apply(Math.min(max, Math.max(min, startWidth + (event.clientX - startX))));
     hideSuggest();
   });
 
-  document.addEventListener('mouseup', () => {
-    if (!dragging) return;
-    dragging = false;
-    handle.classList.remove('dragging');
-    document.body.classList.remove('resizing');
-    persist();
-  });
+  handle.addEventListener('pointerup', finish);
+  handle.addEventListener('pointercancel', finish);
+  handle.addEventListener('lostpointercapture', finish);
 
   handle.addEventListener('dblclick', () => {
     apply(defaultValue);
@@ -2613,6 +2698,8 @@ $('set-undo').addEventListener('click', async () => {
 $('btn-settings').addEventListener('click', async () => {
   renderThemeOptions(currentTheme());
   loadRestorePoint();
+  loadAuthState(); // 刷新访问密码状态，避免多设备/多标签页时状态过期
+  $('set-load-images').checked = state.loadImages;
   try {
     const settings = await api('/api/settings');
     const value = String(settings.pop3_interval_minutes || '0');
@@ -2625,6 +2712,12 @@ $('btn-settings').addEventListener('click', async () => {
     $('set-contacts-auto').checked = true;
   }
   openModal('modal-settings');
+});
+
+$('set-load-images').addEventListener('change', (event) => {
+  setLoadImages(event.target.checked);
+  if (state.currentDetail) renderReader(state.currentDetail);
+  toast(event.target.checked ? '已允许加载邮件中的外部图片' : '已拦截邮件中的外部图片');
 });
 
 $('set-contacts-backfill').addEventListener('click', async () => {
@@ -2651,9 +2744,153 @@ $('set-save').addEventListener('click', async () => {
 
 applyTheme(currentTheme());
 
+// ---------------------------------------------------------------- 访问密码
+
+function renderAuthSection() {
+  const status = $('set-auth-status');
+  if (!status) return;
+  const auth = state.auth || {};
+  const where = auth.loopback ? '仅本机' : '局域网可访问';
+  status.textContent = auth.enabled
+    ? `已启用访问密码（绑定 ${auth.bind || '未知'} · ${where}）`
+    : `未启用访问密码（绑定 ${auth.bind || '未知'} · ${where}）`;
+
+  const logout = $('set-auth-logout');
+  const disable = $('set-auth-disable');
+  logout.hidden = !auth.enabled;
+  disable.hidden = !auth.enabled;
+
+  const hint = $('set-auth-hint');
+  if (!auth.enabled && !auth.loopback) {
+    hint.textContent = '⚠ 当前允许局域网访问但没有设置密码：任何能连到该端口的人都能看到全部邮件、删除账户。请立即设置访问密码。';
+    hint.className = 'hint-block danger-hint';
+  } else if (!auth.enabled) {
+    hint.textContent = '仅本机使用可以不设密码；如果要在手机 / 平板上访问，建议设置访问密码。';
+    hint.className = 'hint-block';
+  } else {
+    hint.textContent = '其他设备需要输入密码才能访问；修改密码会让其他设备退出登录。';
+    hint.className = 'hint-block';
+  }
+}
+
+async function loadAuthState() {
+  try {
+    state.auth = await api('/api/auth/state');
+  } catch (_) {
+    return;
+  }
+  renderAuthSection();
+  if (!state.auth.enabled && !state.auth.loopback) {
+    toast(
+      `当前绑定 ${state.auth.bind}，局域网可访问但没有设置访问密码。\n请到「设置 → 访问密码」设置后再用手机访问。`,
+      true,
+      12000,
+    );
+  }
+}
+
+function openPasswordDialog() {
+  const enabled = Boolean(state.auth && state.auth.enabled);
+  $('pw-old-row').hidden = !enabled;
+  $('auth-old').value = '';
+  $('auth-new').value = '';
+  $('auth-confirm').value = '';
+  $('password-modal-title').textContent = enabled ? '修改访问密码' : '设置访问密码';
+  openModal('modal-password');
+  setTimeout(() => $(enabled ? 'auth-old' : 'auth-new').focus(), 0);
+}
+
+$('set-auth-password').addEventListener('click', openPasswordDialog);
+
+$('auth-save').addEventListener('click', async () => {
+  const enabled = Boolean(state.auth && state.auth.enabled);
+  const oldPassword = $('auth-old').value;
+  const password = $('auth-new').value;
+  const confirm = $('auth-confirm').value;
+  if (enabled && !oldPassword) {
+    toast('请输入当前密码', true);
+    $('auth-old').focus();
+    return;
+  }
+  if (!password) {
+    toast('请输入新密码', true);
+    $('auth-new').focus();
+    return;
+  }
+  if (password.length < 6) {
+    toast('新密码至少 6 位', true);
+    $('auth-new').focus();
+    return;
+  }
+  if (password !== confirm) {
+    toast('两次输入的密码不一致', true);
+    $('auth-confirm').focus();
+    return;
+  }
+  try {
+    await api('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({
+        old_password: enabled ? oldPassword : null,
+        password,
+      }),
+    });
+    toast('访问密码已保存');
+    closeModal('modal-password');
+    await loadAuthState();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$('set-auth-logout').addEventListener('click', async () => {
+  try {
+    await api('/api/auth/logout', { method: 'POST' });
+  } catch (_) { /* 忽略 */ }
+  location.replace('/login');
+});
+
+$('set-auth-disable').addEventListener('click', async () => {
+  const password = prompt('输入当前访问密码以关闭密码保护：');
+  if (!password) return;
+  try {
+    await api('/api/auth/password/disable', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+    toast('已关闭访问密码');
+    await loadAuthState();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------- 移动端
+
+$('mobile-menu').addEventListener('click', () => setMobileView('accounts'));
+$('mobile-back-accounts').addEventListener('click', () => setMobileView('accounts'));
+$('mobile-compose').addEventListener('click', openCompose);
+
+window.addEventListener('resize', () => {
+  const layout = $('main-layout');
+  if (!isMobileLayout()) {
+    delete layout.dataset.mobileView;
+    return;
+  }
+  if (!layout.dataset.mobileView) {
+    setMobileView(state.currentFolderId ? 'list' : 'accounts');
+  }
+});
+
 // ---------------------------------------------------------------- 启动
 
-loadAccounts().catch((err) => {
+loadAuthState();
+
+loadAccounts().then(() => {
+  if (isMobileLayout()) {
+    setMobileView(state.currentFolderId ? 'list' : 'accounts');
+  }
+}).catch((err) => {
   toast(`加载失败：${err.message}`, true);
   $('sidebar-content').replaceChildren(el('div', { class: 'sidebar-empty' }, `加载失败：${err.message}`));
 });

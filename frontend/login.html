@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wormail · 登录</title>
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --panel: #ffffff;
+      --border: #e2e5ea;
+      --text: #1d2330;
+      --muted: #6b7484;
+      --accent: #2f6fed;
+      --accent-soft: #e8effe;
+      --danger: #d64545;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #12161d;
+        --panel: #1a1f27;
+        --border: #2a313c;
+        --text: #e6eaf0;
+        --muted: #8b94a3;
+        --accent: #5b8cff;
+        --accent-soft: #1e2b45;
+        --danger: #ef6b6b;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: radial-gradient(120% 120% at 20% 0%, var(--accent-soft), var(--bg) 60%);
+      color: var(--text);
+      font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      padding: 26px 24px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 18px 48px rgba(16, 24, 40, .12);
+    }
+    .brand { font-size: 20px; font-weight: 700; color: var(--accent); letter-spacing: .5px; }
+    .sub { color: var(--muted); font-size: 13px; margin: 4px 0 20px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+    input {
+      width: 100%;
+      margin-top: 5px;
+      padding: 10px 12px;
+      font: inherit;
+      color: var(--text);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+    button {
+      width: 100%;
+      margin-top: 6px;
+      padding: 10px 14px;
+      font: inherit;
+      font-weight: 600;
+      color: #fff;
+      background: var(--accent);
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: .6; cursor: default; }
+    .msg { min-height: 20px; margin-top: 10px; font-size: 13px; color: var(--danger); }
+    .tip { margin-top: 14px; font-size: 12px; color: var(--muted); line-height: 1.7; }
+  </style>
+</head>
+<body>
+  <form class="card" id="form" novalidate>
+    <div class="brand">wormail</div>
+    <div class="sub" id="subtitle">正在读取状态…</div>
+
+    <div id="login-fields" hidden>
+      <label>访问密码
+        <input id="password" type="password" autocomplete="current-password" required>
+      </label>
+    </div>
+
+    <div id="setup-fields" hidden>
+      <label>设置访问密码
+        <input id="new-password" type="password" autocomplete="new-password" minlength="6" required>
+      </label>
+      <label>确认密码
+        <input id="new-password2" type="password" autocomplete="new-password" minlength="6" required>
+      </label>
+    </div>
+
+    <button id="submit" type="submit" disabled>继续</button>
+    <div class="msg" id="msg"></div>
+    <div class="tip" id="tip"></div>
+  </form>
+
+  <script>
+    'use strict';
+    const $ = (id) => document.getElementById(id);
+    let mode = 'loading';
+    let busy = false;
+
+    function setMessage(text) { $('msg').textContent = text || ''; }
+
+    async function api(path, options = {}) {
+      const res = await fetch(path, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* 非 JSON 响应 */ }
+      if (!res.ok) {
+        throw new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
+      }
+      return data;
+    }
+
+    function setMode(next) {
+      mode = next;
+      $('login-fields').hidden = next !== 'login';
+      $('setup-fields').hidden = next !== 'setup';
+      $('submit').disabled = false;
+      $('submit').textContent = next === 'setup' ? '设置并进入' : '登录';
+      const target = next === 'setup' ? $('new-password') : $('password');
+      setTimeout(() => target.focus(), 30);
+    }
+
+    async function init() {
+      try {
+        const state = await api('/api/auth/state');
+        if (!state.enabled) {
+          $('subtitle').textContent = '首次使用：先设置一个访问密码';
+          $('tip').textContent = '设置后，其他设备（手机 / 平板）访问时需要输入这个密码。密码只保存在这台电脑上。';
+          setMode('setup');
+        } else if (state.authenticated) {
+          location.replace('/');
+        } else {
+          $('subtitle').textContent = '请输入访问密码';
+          $('tip').textContent = '这是本机自托管的邮件服务，仅限已授权设备访问。';
+          setMode('login');
+        }
+      } catch (err) {
+        $('subtitle').textContent = '无法连接服务';
+        setMessage(`读取状态失败：${err.message}`);
+      }
+    }
+
+    async function submitForm() {
+      if (busy) return;
+      if (mode === 'loading') {
+        setMessage('页面还在初始化，请稍等一秒再点，或刷新页面');
+        return;
+      }
+      setMessage('');
+
+      if (mode === 'setup') {
+        const password = $('new-password').value;
+        const confirm = $('new-password2').value;
+        if (!password) return setMessage('请设置访问密码');
+        if (password.length < 6) return setMessage('密码至少 6 位');
+        if (password !== confirm) return setMessage('两次输入的密码不一致');
+
+        busy = true;
+        $('submit').disabled = true;
+        $('submit').textContent = '正在设置…';
+        try {
+          await api('/api/auth/password', {
+            method: 'POST',
+            body: JSON.stringify({ password }),
+          });
+          await verifyCookieAndEnter();
+        } catch (err) {
+          setMessage(err.message || '设置失败');
+          busy = false;
+          $('submit').disabled = false;
+          $('submit').textContent = '设置并进入';
+        }
+        return;
+      }
+
+      const password = $('password').value;
+      if (!password) return setMessage('请输入密码');
+
+      busy = true;
+      $('submit').disabled = true;
+      $('submit').textContent = '登录中…';
+      try {
+        await api('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ password }),
+        });
+        await verifyCookieAndEnter();
+      } catch (err) {
+        setMessage(err.message || '登录失败');
+        busy = false;
+        $('submit').disabled = false;
+        $('submit').textContent = '登录';
+      }
+    }
+
+    // 登录成功后确认 Cookie 真的生效，避免"浏览器拦 Cookie → 静默跳回登录页"
+    async function verifyCookieAndEnter() {
+      try {
+        const state = await api('/api/auth/state');
+        if (!state.authenticated) {
+          throw new Error('登录成功但浏览器没有保存 Cookie。请允许本站使用 Cookie（或退出无痕模式）后重试。');
+        }
+      } catch (err) {
+        setMessage(err.message || '无法确认登录状态');
+        busy = false;
+        $('submit').disabled = false;
+        $('submit').textContent = mode === 'setup' ? '设置并进入' : '登录';
+        return;
+      }
+      location.replace('/');
+    }
+
+    $('form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      submitForm();
+    });
+    $('submit').addEventListener('click', (event) => {
+      // 某些环境下表单提交事件被拦截，这里兜底
+      if (event) event.preventDefault();
+      submitForm();
+    });
+
+    init();
+  </script>
+</body>
+</html>

@@ -102,7 +102,13 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     let addr = listener.local_addr()?;
-    let url = format!("http://{addr}");
+    // 绑定 0.0.0.0 时，浏览器用 127.0.0.1 打开更可靠
+    let browse_addr = if addr.ip().is_unspecified() {
+        format!("127.0.0.1:{}", addr.port())
+    } else {
+        addr.to_string()
+    };
+    let url = format!("http://{browse_addr}");
     tracing::info!(
         "wormail 已启动: {url} （数据目录: {}）",
         config.data_dir.display()

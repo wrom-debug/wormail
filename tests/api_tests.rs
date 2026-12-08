@@ -1834,3 +1834,181 @@ async fn account_health_is_recorded_after_connection_test() {
     assert!(!account["last_error"].as_str().unwrap().is_empty());
     assert!(account["last_error_at"].as_i64().unwrap() > 0);
 }
+
+// ---------------------------------------------------------------- 鉴权
+
+/// 带 Cookie 的通用请求：返回 (状态码, JSON, Set-Cookie, Location)
+async fn request_with_cookie(
+    app: &TestApp,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    cookie: Option<&str>,
+) -> (StatusCode, Value, Option<String>, Option<String>) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(cookie) = cookie {
+        builder = builder.header(header::COOKIE, cookie);
+    }
+    let request = builder
+        .body(Body::from(
+            body.map(|b| b.to_string()).unwrap_or_else(|| "{}".to_string()),
+        ))
+        .unwrap();
+    let response = app.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let set_cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .map(|v| v.to_str().unwrap_or("").to_string());
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .map(|v| v.to_str().unwrap_or("").to_string());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, value, set_cookie, location)
+}
+
+#[tokio::test]
+async fn auth_password_then_login_and_logout() {
+    let app = new_app();
+
+    // 没有设置密码时，一切照旧（兼容本机老用法 / 老测试）
+    let (status, state) = send(&app, "GET", "/api/auth/state", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["enabled"], false);
+    let (status, _) = send(&app, "GET", "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 首次设置密码：不需要旧密码，并自动登录
+    let (status, value, set_cookie, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(json!({ "password": "s3cret-pass" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "设置密码失败: {value}");
+    let cookie = set_cookie.expect("应返回会话 Cookie");
+    assert!(cookie.contains("wormail_session="), "{cookie}");
+    let session = cookie.split(';').next().unwrap().to_string();
+
+    // 未登录：API 401，页面跳登录页
+    let (status, _) = send(&app, "GET", "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _, location) = request_with_cookie(&app, "GET", "/", None, None).await;
+    assert!(status.is_redirection(), "页面应跳转: {status}");
+    assert_eq!(location.as_deref(), Some("/login"));
+
+    // 登录页公开可访问
+    let request = Request::builder().uri("/login").body(Body::empty()).unwrap();
+    let response = app.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // 密码错误 → 401
+    let (status, value, _, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": "wrong" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+
+    // 密码正确 → 拿到新 Cookie，可访问 API 和首页
+    let (status, _, set_cookie, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": "s3cret-pass" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let login_cookie = set_cookie.unwrap();
+    let login_session = login_cookie.split(';').next().unwrap().to_string();
+    let (status, ..) = request_with_cookie(&app, "GET", "/api/accounts", None, Some(&login_session)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ..) = request_with_cookie(&app, "GET", "/", None, Some(&login_session)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 改密码必须带旧密码
+    let (status, _, _, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(json!({ "old_password": "bad", "password": "another-pass" })),
+        Some(&login_session),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, set_cookie, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(json!({ "old_password": "s3cret-pass", "password": "another-pass" })),
+        Some(&login_session),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let new_session = set_cookie.unwrap().split(';').next().unwrap().to_string();
+
+    // 换密码后旧会话失效
+    let (status, ..) = request_with_cookie(&app, "GET", "/api/accounts", None, Some(&login_session)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "旧会话应失效");
+
+    // 登出 → 会话失效
+    let (status, _, set_cookie, _) =
+        request_with_cookie(&app, "POST", "/api/auth/logout", Some(json!({})), Some(&new_session)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(set_cookie.unwrap().contains("Max-Age=0"));
+    let (status, ..) = request_with_cookie(&app, "GET", "/api/accounts", None, Some(&new_session)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 关闭鉴权需要已登录 + 当前密码
+    let (status, _, set_cookie, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "password": "another-pass" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let disable_session = set_cookie.unwrap().split(';').next().unwrap().to_string();
+    let (status, ..) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/password/disable",
+        Some(json!({ "password": "another-pass" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "未登录不能关闭鉴权");
+    let (status, _, _, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/password/disable",
+        Some(json!({ "password": "another-pass" })),
+        Some(&disable_session),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, state) = send(&app, "GET", "/api/auth/state", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["enabled"], false);
+    let (status, _) = send(&app, "GET", "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    // 关闭鉴权后的 Cookie 不再被接受（但也不会阻止访问）
+    let _ = cookie;
+}

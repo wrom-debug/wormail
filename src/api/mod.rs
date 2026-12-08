@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod auth;
 pub mod contacts;
 pub mod error;
 pub mod folders;
@@ -17,6 +18,13 @@ use crate::AppState;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        // 鉴权（登录页 / 登录 / 登出 / 设置密码）
+        .route("/login", get(auth::login_page))
+        .route("/api/auth/state", get(auth::state))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/password", post(auth::set_password))
+        .route("/api/auth/password/disable", post(auth::disable_password))
         // 账户
         .route("/api/accounts", get(accounts::list).post(accounts::create))
         .route(
@@ -84,5 +92,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .fallback(static_assets::serve)
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_auth,
+        ))
         .with_state(state)
 }

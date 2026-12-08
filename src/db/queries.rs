@@ -1344,3 +1344,64 @@ mod account_health_tests {
         assert_eq!(classify_account_error("something odd"), "other");
     }
 }
+
+// ------------------------------- 设置读取 & 登录会话 -------------------------------
+
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn delete_setting(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    Ok(())
+}
+
+pub fn create_auth_session(
+    conn: &Connection,
+    token: &str,
+    expires_at: i64,
+    user_agent: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO auth_sessions (token, created_at, expires_at, user_agent) VALUES (?1,?2,?3,?4)",
+        params![token, now(), expires_at, user_agent],
+    )?;
+    Ok(())
+}
+
+pub fn auth_session_valid(conn: &Connection, token: &str) -> Result<bool> {
+    let expires: Option<i64> = conn
+        .query_row(
+            "SELECT expires_at FROM auth_sessions WHERE token = ?1",
+            [token],
+            |r| r.get(0),
+        )
+        .ok();
+    match expires {
+        Some(expires_at) if expires_at > now() => Ok(true),
+        Some(_) => {
+            conn.execute("DELETE FROM auth_sessions WHERE token = ?1", [token])?;
+            Ok(false)
+        }
+        None => Ok(false),
+    }
+}
+
+pub fn delete_auth_session(conn: &Connection, token: &str) -> Result<()> {
+    conn.execute("DELETE FROM auth_sessions WHERE token = ?1", [token])?;
+    Ok(())
+}
+
+pub fn delete_all_auth_sessions(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM auth_sessions", [])?;
+    Ok(())
+}
+
+/// 清理过期会话（登录时顺手调用）。
+pub fn purge_expired_auth_sessions(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?1", [now()])?;
+    Ok(())
+}
