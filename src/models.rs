@@ -23,6 +23,13 @@ pub struct Account {
     /// 是否已保存密码（从不返回密码本身）
     pub has_password: bool,
     pub is_active: bool,
+    /// 最近一次连接成功时间
+    pub last_ok_at: Option<i64>,
+    /// 最近一次连接失败原因；成功后清空
+    pub last_error: Option<String>,
+    pub last_error_at: Option<i64>,
+    /// auth / network / key / other
+    pub last_error_kind: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -296,30 +303,9 @@ pub struct ImportFolderRequest {
     pub recursive: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Selection {
-    #[serde(default)]
-    pub account_ids: Vec<i64>,
-    #[serde(default)]
-    pub folder_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ExportRequest {
-    pub output_path: String,
-    #[serde(default)]
-    pub selection: Option<Selection>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct BackupRequest {
-    pub path: String,
-    #[serde(default)]
-    pub mode: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct SettingsPayload(pub HashMap<String, String>);
+
 
 // ---------- 小工具 ----------
 

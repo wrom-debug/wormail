@@ -30,14 +30,18 @@ fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         username: row.get(10)?,
         has_password: row.get::<_, Option<String>>(11)?.is_some(),
         is_active: row.get::<_, i64>(12)? != 0,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        last_ok_at: row.get(13)?,
+        last_error: row.get(14)?,
+        last_error_at: row.get(15)?,
+        last_error_kind: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
     })
 }
 
 const ACCOUNT_COLS: &str = "id, email_address, display_name, protocol, incoming_host, incoming_port, \
      incoming_ssl, outgoing_host, outgoing_port, outgoing_ssl, username, password_enc, \
-     is_active, created_at, updated_at";
+     is_active, last_ok_at, last_error, last_error_at, last_error_kind, created_at, updated_at";
 
 pub fn list_accounts(conn: &Connection) -> Result<Vec<Account>> {
     let sql = format!("SELECT {ACCOUNT_COLS} FROM accounts ORDER BY id");
@@ -1271,4 +1275,72 @@ pub fn collect_contacts_from_history(conn: &Connection) -> Result<usize> {
         total += auto_collect_contacts_inner(conn, from.as_deref(), from_name.as_deref(), &recipients)?;
     }
     Ok(total)
+}
+
+// ------------------------------- 账户连接健康状态 -------------------------------
+
+/// 把错误粗分为几类，前端据此给不同建议。
+pub fn classify_account_error(message: &str) -> &'static str {
+    let lower = message.to_lowercase();
+    if message.contains("解密失败") || message.contains("密钥") {
+        return "key";
+    }
+    if [
+        "authentication", "authenticate", "auth", "login", "credential", "password",
+        "unsafe login", "认证", "登录失败", "授权码",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+    {
+        return "auth";
+    }
+    if [
+        "timeout", "timed out", "connection refused", "connect", "dns", "resolve",
+        "unreachable", "handshake", "tls", "ssl", "超时", "连接", "网络",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+    {
+        return "network";
+    }
+    "other"
+}
+
+pub fn record_account_ok(conn: &Connection, account_id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE accounts SET last_ok_at = ?2, last_error = NULL, last_error_at = NULL, \
+         last_error_kind = NULL WHERE id = ?1",
+        params![account_id, now()],
+    )?;
+    Ok(())
+}
+
+pub fn record_account_error(conn: &Connection, account_id: i64, message: &str) -> Result<()> {
+    let kind = classify_account_error(message);
+    conn.execute(
+        "UPDATE accounts SET last_error = ?2, last_error_at = ?3, last_error_kind = ?4 \
+         WHERE id = ?1",
+        params![account_id, message, now(), kind],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod account_health_tests {
+    use super::classify_account_error;
+
+    #[test]
+    fn classifies_auth_errors() {
+        assert_eq!(classify_account_error("LOGIN failed: invalid credentials"), "auth");
+        assert_eq!(classify_account_error("IMAP AUTHENTICATE 认证失败"), "auth");
+        assert_eq!(classify_account_error("Unsafe Login. Please contact"), "auth");
+    }
+
+    #[test]
+    fn classifies_key_and_network_errors() {
+        assert_eq!(classify_account_error("解密失败（密钥不匹配或数据损坏）"), "key");
+        assert_eq!(classify_account_error("Connection refused (os error 111)"), "network");
+        assert_eq!(classify_account_error("operation timed out"), "network");
+        assert_eq!(classify_account_error("something odd"), "other");
+    }
 }

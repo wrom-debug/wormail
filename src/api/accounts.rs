@@ -90,15 +90,36 @@ pub async fn test(
     };
 
     if account.protocol == "local" {
+        {
+            let conn = state.db.lock().unwrap();
+            queries::record_account_ok(&conn, account.id)?;
+        }
         return Ok(Json(serde_json::json!({
             "ok": true,
-            "incoming": { "ok": true, "message": "本地账户无需连接" },
-            "outgoing": { "ok": true, "message": "本地账户无需连接" }
+            "advice": "",
+            "incoming": { "ok": true, "message": "本地账户无需连接", "kind": "ok" },
+            "outgoing": { "ok": true, "message": "本地账户无需连接", "kind": "ok" }
         })));
     }
 
     let password = match password_enc {
-        Some(enc) => Some(state.crypto.decrypt(&enc)?),
+        Some(enc) => match state.crypto.decrypt(&enc) {
+            Ok(password) => Some(password),
+            Err(err) => {
+                // 本机密钥与密文不匹配（换机恢复后常见）：返回结构化错误，不抛 500
+                let message = format!("{err:#}");
+                {
+                    let conn = state.db.lock().unwrap();
+                    let _ = queries::record_account_error(&conn, account.id, &message);
+                }
+                return Ok(Json(serde_json::json!({
+                    "ok": false,
+                    "advice": "本机密钥与保存的密码不匹配，请重新填写密码/授权码。",
+                    "incoming": { "ok": false, "message": message, "kind": "key" },
+                    "outgoing": { "ok": false, "message": message, "kind": "key" }
+                })));
+            }
+        },
         None => None,
     };
 
@@ -121,8 +142,12 @@ pub async fn test(
             .await
             .map_err(|e| ApiError::internal(format!("测试线程异常: {e}")))?;
             incoming = match result {
-                Ok(message) => serde_json::json!({ "ok": true, "message": message }),
-                Err(err) => serde_json::json!({ "ok": false, "message": format!("{err:#}") }),
+                Ok(message) => serde_json::json!({ "ok": true, "message": message, "kind": "ok" }),
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    let kind = queries::classify_account_error(&message);
+                    serde_json::json!({ "ok": false, "message": message, "kind": kind })
+                }
             };
         }
         "imap" => {
@@ -141,8 +166,12 @@ pub async fn test(
             .await
             .map_err(|e| ApiError::internal(format!("测试线程异常: {e}")))?;
             incoming = match result {
-                Ok(message) => serde_json::json!({ "ok": true, "message": message }),
-                Err(err) => serde_json::json!({ "ok": false, "message": format!("{err:#}") }),
+                Ok(message) => serde_json::json!({ "ok": true, "message": message, "kind": "ok" }),
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    let kind = queries::classify_account_error(&message);
+                    serde_json::json!({ "ok": false, "message": message, "kind": kind })
+                }
             };
         }
         _ => {}
@@ -169,8 +198,12 @@ pub async fn test(
                 .await
                 .map_err(|e| ApiError::internal(format!("测试线程异常: {e}")))?;
                 outgoing = match result {
-                    Ok(message) => serde_json::json!({ "ok": true, "message": message }),
-                    Err(err) => serde_json::json!({ "ok": false, "message": format!("{err:#}") }),
+                    Ok(message) => serde_json::json!({ "ok": true, "message": message, "kind": "ok" }),
+                    Err(err) => {
+                        let message = format!("{err:#}");
+                        let kind = queries::classify_account_error(&message);
+                        serde_json::json!({ "ok": false, "message": message, "kind": kind })
+                    }
                 };
             }
             None => {
@@ -181,10 +214,41 @@ pub async fn test(
 
     let incoming_ok = incoming["ok"].as_bool().unwrap_or(false);
     let outgoing_ok = outgoing["ok"].as_bool().unwrap_or(false) || !has_smtp;
+    let overall_ok = incoming_ok && outgoing_ok;
+
+    // 记录健康状态：成功清空错误，失败按分类保存原因
+    let failure = if !incoming_ok {
+        Some((
+            incoming["message"].as_str().unwrap_or("收件连接失败").to_string(),
+            incoming["kind"].as_str().unwrap_or("other").to_string(),
+        ))
+    } else if !outgoing_ok {
+        Some((
+            outgoing["message"].as_str().unwrap_or("发件连接失败").to_string(),
+            outgoing["kind"].as_str().unwrap_or("other").to_string(),
+        ))
+    } else {
+        None
+    };
+    {
+        let conn = state.db.lock().unwrap();
+        match &failure {
+            None => queries::record_account_ok(&conn, account.id)?,
+            Some((message, _)) => queries::record_account_error(&conn, account.id, message)?,
+        }
+    }
+    let advice = match failure.as_ref().map(|(_, kind)| kind.as_str()) {
+        Some("key") => "本机密钥与保存的密码不匹配，请重新填写密码/授权码。",
+        Some("auth") => "认证失败：请检查密码；QQ / 163 / 126 等邮箱要填「授权码」，不是登录密码。",
+        Some("network") => "连接失败：请检查收件/发件服务器地址、端口和 SSL 设置。",
+        Some(_) => "连接失败：请查看具体错误信息。",
+        None => "",
+    };
     Ok(Json(serde_json::json!({
-        "ok": incoming_ok && outgoing_ok,
+        "ok": overall_ok,
         "incoming": incoming,
         "outgoing": outgoing,
+        "advice": advice,
     })))
 }
 
@@ -259,8 +323,29 @@ pub async fn sync(
                     task.status = "failed".to_string();
                     task.errors.push(format!("同步线程崩溃: {reason}"));
                 });
+                {
+                    let conn = state_for_panic.db.lock().unwrap();
+                    let _ = queries::record_account_error(
+                        &conn,
+                        id,
+                        &format!("同步线程崩溃: {reason}"),
+                    );
+                }
                 return;
             }
+        };
+
+        let health: Option<Option<String>> = match &result {
+            Ok((_, _, failed, errors)) => {
+                if *failed > 0 || !errors.is_empty() {
+                    Some(Some(
+                        errors.first().cloned().unwrap_or_else(|| "部分邮件收取失败".to_string()),
+                    ))
+                } else {
+                    Some(None)
+                }
+            }
+            Err(err) => Some(Some(format!("{err:#}"))),
         };
 
         super::tasks::update(&state_bg, &task_bg, |task| match result {
@@ -277,6 +362,14 @@ pub async fn sync(
                 task.errors.push(format!("{err:#}"));
             }
         });
+
+        if let Some(outcome) = health {
+            let conn = state_bg.db.lock().unwrap();
+            let _ = match outcome {
+                None => queries::record_account_ok(&conn, id),
+                Some(message) => queries::record_account_error(&conn, id, &message),
+            };
+        }
     });
 
     let task = super::tasks::get(&state, &task_id)

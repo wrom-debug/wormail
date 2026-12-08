@@ -160,7 +160,7 @@
         <label>邮箱地址<input id="contact-email" placeholder="name@example.com" autocomplete="off"></label>
         <label class="full">分组<select id="contact-group"></select></label>
       </div>
-      <div class="hint">不填显示名时，会自动从邮箱地址取一个名字（如 <code>zhang.san</code> → <code>zhang san</code>）。</div>
+      <div class="hint-block">不填显示名时，会自动从邮箱地址取一个名字（如 <code>zhang.san</code> → <code>zhang san</code>）。</div>
       <div class="modal-actions">
         <button data-close="modal-contact">取消</button>
         <button class="primary" id="contact-submit">保存</button>
@@ -173,7 +173,7 @@
     <div class="modal">
       <h2 id="group-modal-title">新建分组</h2>
       <label>分组名称<input id="group-name" placeholder="例如：同事"></label>
-      <div class="hint">删除分组只会让组内联系人回到「未分组」，不会删除联系人。</div>
+      <div class="hint-block">删除分组只会让组内联系人回到「未分组」，不会删除联系人。</div>
       <div class="modal-actions">
         <button data-close="modal-group">取消</button>
         <button class="primary" id="group-submit">保存</button>
@@ -213,23 +213,14 @@
   <!-- 导出弹窗 -->
   <div class="modal-backdrop" id="modal-export" hidden>
     <div class="modal wide">
-      <h2>导出</h2>
-      <div class="grid">
-        <label>导出范围
-          <select id="exp-mode">
-            <option value="full">全量快照</option>
-            <option value="selective">选择性导出</option>
-          </select>
-        </label>
-        <div class="full hint">勾选父文件夹会自动包含其子文件夹；选择性导出至少要选一个文件夹。</div>
-        <div class="full">
-          <div class="pick-row">
-            <button id="exp-pick" type="button" class="primary">选择保存位置并导出…</button>
-            <span id="exp-summary" class="hint">未选择（将保存到浏览器下载目录）</span>
-          </div>
-        </div>
+      <h2>导出备份</h2>
+      <div class="hint-block">
+        导出包含全部账户、文件夹、邮件、附件、通讯录、分组、同步状态与设置。
       </div>
-      <div id="exp-tree" class="tree" hidden></div>
+      <div class="pick-row" style="margin-top:12px">
+        <button id="exp-pick" type="button" class="primary">选择保存位置并导出…</button>
+        <span class="hint">不选则保存到浏览器下载目录</span>
+      </div>
       <div id="exp-progress" class="progress" hidden>
         <div class="progress-bar"><div id="exp-progress-fill"></div></div>
         <div id="exp-progress-text"></div>
@@ -252,15 +243,9 @@
         <input type="file" id="bak-input" accept=".db,.sqlite,.sqlite3" hidden>
       </div>
       <div id="bak-preview" class="backup-preview" hidden></div>
-      <label class="hint"><input type="checkbox" id="bak-advanced"> 显示高级选项（危险操作）</label>
-      <div id="bak-advanced-panel" hidden>
-        <label>恢复方式
-          <select id="bak-mode">
-            <option value="merge">合并（默认，保留现有数据）</option>
-            <option value="replace">替换（清空当前库，回到备份状态）</option>
-          </select>
-        </label>
-        <div class="hint danger-hint">替换会丢弃当前全部数据。另外备份不含本机密钥，恢复后的账户密码需要重新填写。</div>
+      <div class="hint-block danger-hint">
+        恢复会<b>替换当前全部数据</b>。恢复前会自动保存一份安全副本，可在设置里一键撤销；
+        备份不含本机密钥，恢复后的账户密码需要重新填写。
       </div>
       <div class="modal-actions">
         <button data-close="modal-backup">取消</button>
@@ -297,6 +282,15 @@
           <button id="set-backup" type="button">恢复备份</button>
         </div>
         <div class="hint">导入邮件、导出快照、从备份恢复都收在这里了。</div>
+      </section>
+
+      <section class="settings-section">
+        <h3>安全副本</h3>
+        <div id="set-restore-point" class="hint-block">正在读取…</div>
+        <div class="settings-actions">
+          <button id="set-undo" type="button" class="danger" disabled>一键撤销上次恢复</button>
+        </div>
+        <div class="hint-block">每次恢复备份前会自动保存当前数据；撤销会把数据换回恢复前的状态（可来回切换）。</div>
       </section>
 
       <section class="settings-section">

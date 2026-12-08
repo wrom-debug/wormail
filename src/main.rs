@@ -73,12 +73,27 @@ async fn main() -> anyhow::Result<()> {
                         }
                     })
                     .await;
+                    let health = match &result {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(err)) => Err(format!("{err:#}")),
+                        Err(err) => Err(format!("定时收取任务异常: {err}")),
+                    };
                     match result {
                         Ok(Ok(inserted)) => {
                             tracing::info!("定时收取账户 {account_id}：新增 {inserted} 封")
                         }
                         Ok(Err(err)) => tracing::warn!("定时收取账户 {account_id} 失败: {err:#}"),
                         Err(err) => tracing::warn!("定时收取任务异常: {err}"),
+                    }
+                    // 记录连接健康状态，供界面提示
+                    {
+                        let conn = scheduler_state.db.lock().unwrap();
+                        let _ = match health {
+                            Ok(()) => queries::record_account_ok(&conn, account_id),
+                            Err(message) => {
+                                queries::record_account_error(&conn, account_id, &message)
+                            }
+                        };
                     }
                 }
             }

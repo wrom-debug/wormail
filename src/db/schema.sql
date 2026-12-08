@@ -15,6 +15,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     username        TEXT,
     password_enc    TEXT,
     is_active       INTEGER NOT NULL DEFAULT 1,
+    -- 最近一次连接健康检查：成功时间 / 失败原因与分类
+    last_ok_at      INTEGER,
+    last_error      TEXT,
+    last_error_at   INTEGER,
+    last_error_kind TEXT,
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
 );

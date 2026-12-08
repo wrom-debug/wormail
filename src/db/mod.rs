@@ -51,6 +51,23 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     // 索引必须等列存在后再建（老库执行 SCHEMA 时还没有 group_id）
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_contacts_group ON contacts(group_id);")?;
+
+    // 账户连接健康状态（老库补列）
+    for (column, decl) in [
+        ("last_ok_at", "INTEGER"),
+        ("last_error", "TEXT"),
+        ("last_error_at", "INTEGER"),
+        ("last_error_kind", "TEXT"),
+    ] {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('accounts') WHERE name = ?1",
+            [column],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            conn.execute_batch(&format!("ALTER TABLE accounts ADD COLUMN {column} {decl};"))?;
+        }
+    }
     Ok(())
 }
 

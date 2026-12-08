@@ -48,7 +48,7 @@ fn split_addrs(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn pct_encode(text: &str) -> String {
+pub(crate) fn pct_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.as_bytes() {
         match byte {
@@ -61,7 +61,7 @@ fn pct_encode(text: &str) -> String {
     out
 }
 
-fn attachment_disposition(filename: &str) -> String {
+pub(crate) fn attachment_disposition(filename: &str) -> String {
     let ascii: String = filename
         .chars()
         .map(|c| {
@@ -299,11 +299,24 @@ pub async fn send(
         return Err(ApiError::bad_request("本地虚拟账户不能发送邮件"));
     }
     let password = match password_enc {
-        Some(enc) => state.crypto.decrypt(&enc)?,
+        Some(enc) => match state.crypto.decrypt(&enc) {
+            Ok(password) => password,
+            Err(err) => {
+                let message = format!("{err:#}");
+                {
+                    let conn = state.db.lock().unwrap();
+                    let _ = queries::record_account_error(&conn, req.account_id, &message);
+                }
+                return Err(ApiError::bad_request(message));
+            }
+        },
         None => {
-            return Err(ApiError::bad_request(
-                "该账户没有保存密码，请先到「编辑用户」里填写",
-            ))
+            let message = "该账户没有保存密码，请先到「编辑用户」里填写";
+            {
+                let conn = state.db.lock().unwrap();
+                let _ = queries::record_account_error(&conn, req.account_id, message);
+            }
+            return Err(ApiError::bad_request(message));
         }
     };
 
@@ -337,7 +350,7 @@ pub async fn send(
 
     let account_bg = account.clone();
     let password_bg = password.clone();
-    let raw = tokio::task::spawn_blocking(move || {
+    let send_result = tokio::task::spawn_blocking(move || {
         crate::mail::smtp_send::send_mail(
             &account_bg,
             &password_bg,
@@ -350,8 +363,23 @@ pub async fn send(
         )
     })
     .await
-    .map_err(|e| ApiError::internal(format!("发送线程异常: {e}")))?
-    .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    .map_err(|e| ApiError::internal(format!("发送线程异常: {e}")))?;
+
+    let raw = match send_result {
+        Ok(raw) => {
+            let conn = state.db.lock().unwrap();
+            let _ = queries::record_account_ok(&conn, account.id);
+            raw
+        }
+        Err(err) => {
+            let message = format!("{err:#}");
+            {
+                let conn = state.db.lock().unwrap();
+                let _ = queries::record_account_error(&conn, account.id, &message);
+            }
+            return Err(ApiError::bad_request(message));
+        }
+    };
 
     // 存进发件箱（解析真实发出的原文，保证附件 part_index 与下载接口一致）
     let parsed = crate::mail::parser::parse_eml(&raw)?;

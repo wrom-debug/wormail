@@ -1,192 +1,248 @@
-//! 导出与恢复：全量快照、选择性导出、replace / merge 恢复。
+//! 导出与恢复：全量快照、安全副本、撤销恢复、按文件夹导出 zip。
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
-use crate::db::{self, SCHEMA};
-use crate::models::Selection;
+use crate::crypto::Crypto;
+use crate::db;
+use crate::db::queries;
 use crate::AppState;
 
-fn prepare_output(out: &Path) -> Result<()> {
+/// 安全副本固定占一个槽位：`data/backups/pre-restore.db`。
+pub const RESTORE_SNAPSHOT: &str = "pre-restore.db";
+
+pub fn backups_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("backups")
+}
+
+pub fn snapshot_path(data_dir: &Path) -> PathBuf {
+    backups_dir(data_dir).join(RESTORE_SNAPSHOT)
+}
+
+fn ensure_parent(out: &Path) -> Result<()> {
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("无法创建导出目录 {}", parent.display()))?;
         }
     }
-    if out.exists() {
-        fs::remove_file(out).with_context(|| format!("无法覆盖已存在文件 {}", out.display()))?;
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    if path.exists() {
+        fs::remove_file(path).with_context(|| format!("无法覆盖已存在文件 {}", path.display()))?;
     }
     Ok(())
 }
 
-/// 全量快照：VACUUM INTO（会合并 WAL）。
+/// 全量快照：VACUUM INTO（合并 WAL，生成可直接恢复的独立库文件）。
 pub fn export_full(conn: &Connection, out: &Path) -> Result<()> {
-    prepare_output(out)?;
+    ensure_parent(out)?;
+    remove_if_exists(out)?;
     conn.execute("VACUUM INTO ?1", [out.to_string_lossy().to_string()])
         .with_context(|| format!("全量导出到 {} 失败", out.display()))?;
     Ok(())
 }
 
-fn placeholders(ids: &[i64]) -> String {
-    ids.iter().map(|_| "?").collect::<Vec<_>>().join(",")
+/// 覆盖数据库文件前的安全副本（替换前拍快照）。
+pub fn create_safety_snapshot(conn: &Connection, data_dir: &Path) -> Result<PathBuf> {
+    let path = snapshot_path(data_dir);
+    export_full(conn, &path)?;
+    Ok(path)
 }
 
-/// 选择性导出：新建临时库，复制勾选的账户/文件夹及其邮件与附件。
-/// 选择为空时等价于导出全部账户。
-///
-/// 注意：所有拷贝都必须写显式列名。老库的 folders 表是用 ALTER TABLE 补的
-/// parent_id（追加在最后一列），与本文件里 SCHEMA 建表的列顺序不同，
-/// 用 `SELECT *` 会导致列错位。
-pub fn export_selective(conn: &Connection, out: &Path, selection: &Selection) -> Result<()> {
-    let src_path = conn
-        .path()
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("主库不是文件数据库，无法选择性导出"))?;
-    if src_path == out {
-        bail!("导出路径不能与当前数据库相同");
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn release_db_files(state: &AppState) -> Result<()> {
+    // 把当前连接换成内存库，释放文件句柄
+    {
+        let mut guard = state.db.lock().unwrap();
+        *guard = db::open_in_memory()?;
     }
-    prepare_output(out)?;
-
-    let dest = Connection::open(out)
-        .with_context(|| format!("无法创建导出库 {}", out.display()))?;
-    dest.execute_batch(SCHEMA)?;
-    dest.execute(
-        "ATTACH DATABASE ?1 AS src",
-        [src_path.to_string_lossy().to_string()],
-    )?;
-
-    if selection.account_ids.is_empty() && selection.folder_ids.is_empty() {
-        bail!("请至少选择一个文件夹（选择性导出不接受空选择）");
-    }
-
-    // 1. 选出要导出的文件夹，并自动带上所有子孙文件夹
-    let mut parts: Vec<String> = Vec::new();
-    if !selection.account_ids.is_empty() {
-        parts.push(format!(
-            "account_id IN ({})",
-            placeholders(&selection.account_ids)
-        ));
-    }
-    if !selection.folder_ids.is_empty() {
-        parts.push(format!("id IN ({})", placeholders(&selection.folder_ids)));
-    }
-    let base_ids: Vec<i64> = {
-        let sql = format!("SELECT id FROM folders WHERE {}", parts.join(" OR "));
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params_from_iter(
-                selection
-                    .account_ids
-                    .iter()
-                    .copied()
-                    .chain(selection.folder_ids.iter().copied()),
-            ),
-            |r| r.get(0),
-        )?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()?
-    };
-    let mut expanded: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-    for id in base_ids {
-        // 父文件夹被勾选时，子文件夹及其邮件一并导出
-        expanded.extend(crate::db::queries::folder_subtree_ids(conn, id)?);
-    }
-    let folder_ids: Vec<i64> = expanded.into_iter().collect();
-
-    // 2. 账户：勾选账户 + 被勾选文件夹所属账户，避免导出库缺父记录
-    const ACCOUNT_COLUMNS: &str = "id, email_address, display_name, protocol, incoming_host, \
-         incoming_port, incoming_ssl, outgoing_host, outgoing_port, outgoing_ssl, username, \
-         password_enc, is_active, created_at, updated_at";
-    if !selection.account_ids.is_empty() {
-        let sql = format!(
-            "INSERT OR IGNORE INTO accounts ({ACCOUNT_COLUMNS})
-             SELECT {ACCOUNT_COLUMNS} FROM src.accounts WHERE id IN ({})",
-            placeholders(&selection.account_ids)
-        );
-        dest.execute(&sql, rusqlite::params_from_iter(selection.account_ids.iter()))?;
-    }
-    if !folder_ids.is_empty() {
-        let sql = format!(
-            "INSERT OR IGNORE INTO accounts ({ACCOUNT_COLUMNS})
-             SELECT {ACCOUNT_COLUMNS} FROM src.accounts
-             WHERE id IN (SELECT account_id FROM src.folders WHERE id IN ({}))",
-            placeholders(&folder_ids)
-        );
-        dest.execute(&sql, rusqlite::params_from_iter(folder_ids.iter()))?;
-    }
-
-    // 3. 文件夹（显式列名，兼容老库的列顺序）
-    const FOLDER_COLUMNS: &str = "id, account_id, parent_id, name, remote_path, type, \
-         unread_count, total_count, sort_order";
-    if !folder_ids.is_empty() {
-        let sql = format!(
-            "INSERT INTO folders ({FOLDER_COLUMNS})
-             SELECT {FOLDER_COLUMNS} FROM src.folders WHERE id IN ({})",
-            placeholders(&folder_ids)
-        );
-        dest.execute(&sql, rusqlite::params_from_iter(folder_ids.iter()))?;
-    }
-
-    // 4. 邮件
-    const MESSAGE_COLUMNS: &str = "id, account_id, folder_id, message_id, uid, subject, from_addr, \
-         from_name, to_addrs, cc_addrs, bcc_addrs, date_sent, date_received, body_text, body_html, \
-         raw_content, size_bytes, has_attachments, is_read, is_starred, is_draft, is_deleted, source";
-
-    let message_ids: Vec<i64> = if folder_ids.is_empty() {
-        Vec::new()
-    } else {
-        let sql = format!(
-            "SELECT id FROM src.messages WHERE folder_id IN ({})",
-            placeholders(&folder_ids)
-        );
-        let mut stmt = dest.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(folder_ids.iter()), |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()?
-    };
-
-    if !message_ids.is_empty() {
-        let sql = format!(
-            "INSERT INTO messages ({MESSAGE_COLUMNS})
-             SELECT {MESSAGE_COLUMNS} FROM src.messages WHERE id IN ({})",
-            placeholders(&message_ids)
-        );
-        dest.execute(&sql, rusqlite::params_from_iter(message_ids.iter()))?;
-
-        const ATTACHMENT_COLUMNS: &str =
-            "id, message_id, filename, content_type, size_bytes, content_id, part_index";
-        let sql = format!(
-            "INSERT INTO attachments ({ATTACHMENT_COLUMNS})
-             SELECT {ATTACHMENT_COLUMNS} FROM src.attachments WHERE message_id IN ({})",
-            placeholders(&message_ids)
-        );
-        dest.execute(&sql, rusqlite::params_from_iter(message_ids.iter()))?;
-    }
-
-    // 5. 同步状态
-    if !folder_ids.is_empty() {
-        const SYNC_COLUMNS: &str =
-            "id, account_id, folder_id, last_uid, last_sync_at, uid_validity";
-        let sql = format!(
-            "INSERT INTO sync_state ({SYNC_COLUMNS})
-             SELECT {SYNC_COLUMNS} FROM src.sync_state WHERE folder_id IN ({})",
-            placeholders(&folder_ids)
-        );
-        dest.execute(&sql, rusqlite::params_from_iter(folder_ids.iter()))?;
-    }
-
-    // 6. 设置
-    dest.execute(
-        "INSERT INTO settings (key, value) SELECT key, value FROM src.settings",
-        [],
-    )?;
-
-    dest.execute("DETACH DATABASE src", [])?;
-    dest.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    drop(dest);
     Ok(())
+}
+
+fn remove_db_files(state: &AppState) -> Result<()> {
+    let db_path = state.data_dir.join("wormail.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+        if p.exists() {
+            fs::remove_file(&p).with_context(|| format!("删除 {} 失败", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// 把当前库里所有「本机密钥解不开」的密码清空，返回需要重填的邮箱。
+pub fn clear_undecryptable_passwords(conn: &Connection, crypto: &Crypto) -> Result<Vec<String>> {
+    let rows: Vec<(i64, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, email_address, password_enc FROM accounts \
+             WHERE password_enc IS NOT NULL AND password_enc <> ''",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut failed = Vec::new();
+    for (id, email, enc) in rows {
+        if crypto.decrypt(&enc).is_err() {
+            conn.execute(
+                "UPDATE accounts SET password_enc = NULL, updated_at = ?2 WHERE id = ?1",
+                params![id, now_secs()],
+            )?;
+            failed.push(email);
+        }
+    }
+    Ok(failed)
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct RestoreOutcome {
+    /// 替换前生成的安全副本路径
+    pub snapshot_path: Option<String>,
+    /// 密码无法解密、需要重新填写的账户邮箱
+    pub password_required: Vec<String>,
+}
+
+/// 全量替换恢复：先给当前数据拍安全副本，再整库换成备份。
+pub fn restore_replace(state: &AppState, src: &Path) -> Result<RestoreOutcome> {
+    validate_backup(src)?;
+    // 连接异常（例如上次恢复中途失败留下内存库）时不要拍副本，否则会把空库当成“安全副本”
+    {
+        let conn = state.db.lock().unwrap();
+        if conn.path().is_none() {
+            bail!("当前数据库连接异常（不是文件数据库），请重启应用后再恢复");
+        }
+    }
+
+    // 1) 替换前先留退路；失败就中止，绝不在没有副本的情况下覆盖
+    let snapshot = {
+        let conn = state.db.lock().unwrap();
+        create_safety_snapshot(&conn, &state.data_dir)?
+    };
+
+    // 2) 先把备份复制到临时位置（失败的话旧库还没动）
+    let db_path = state.data_dir.join("wormail.db");
+    let staged = state.data_dir.join("wormail.db.incoming");
+    remove_if_exists(&staged)?;
+    fs::copy(src, &staged)
+        .with_context(|| format!("复制备份到 {} 失败", staged.display()))?;
+
+    // 3) 释放句柄 → 删除旧库文件 → 新库上位
+    release_db_files(state)?;
+    remove_db_files(state)?;
+    fs::rename(&staged, &db_path)
+        .with_context(|| format!("启用新数据库 {} 失败", db_path.display()))?;
+
+    // 4) 重新打开（内部会跑 schema / 迁移）
+    state.reopen_db()?;
+
+    // 5) 换机后密码密文可能解不开：清空并提示，避免「显示已保存但收信失败」
+    let failed = {
+        let conn = state.db.lock().unwrap();
+        clear_undecryptable_passwords(&conn, &state.crypto)?
+    };
+
+    Ok(RestoreOutcome {
+        snapshot_path: Some(snapshot.to_string_lossy().to_string()),
+        password_required: failed,
+    })
+}
+
+/// 一键撤销：把安全副本换回主库，同时把撤销前的状态更新为新的安全副本。
+pub fn undo_restore(state: &AppState) -> Result<RestoreOutcome> {
+    let snap = snapshot_path(&state.data_dir);
+    if !snap.exists() {
+        bail!("没有可撤销的安全副本");
+    }
+    validate_backup(&snap)?;
+
+    let db_path = state.data_dir.join("wormail.db");
+    let swap = backups_dir(&state.data_dir).join(".pre-undo.swap");
+
+    // 先把当前库写盘完整，再让出句柄
+    {
+        let conn = state.db.lock().unwrap();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    release_db_files(state)?;
+
+    // 当前库搬到中转位置；失败要能回滚
+    if swap.exists() {
+        let _ = fs::remove_file(&swap);
+    }
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+        if p.exists() {
+            fs::remove_file(&p).with_context(|| format!("删除 {} 失败", p.display()))?;
+        }
+    }
+    fs::rename(&db_path, &swap)
+        .with_context(|| format!("无法移走当前数据库 {}", db_path.display()))?;
+
+    if let Err(err) = fs::copy(&snap, &db_path) {
+        // 回滚：把原库移回去
+        let _ = fs::rename(&swap, &db_path);
+        let _ = state.reopen_db();
+        return Err(anyhow!("撤销恢复失败：{err}"));
+    }
+
+    state.reopen_db()?;
+
+    // 槽位更新为「撤销前」的状态，便于来回切换
+    let _ = fs::remove_file(&snap);
+    fs::rename(&swap, &snap).context("更新安全副本失败（原数据仍在 backups/.pre-undo.swap）")?;
+
+    let failed = {
+        let conn = state.db.lock().unwrap();
+        clear_undecryptable_passwords(&conn, &state.crypto)?
+    };
+
+    Ok(RestoreOutcome {
+        snapshot_path: Some(snap.to_string_lossy().to_string()),
+        password_required: failed,
+    })
+}
+
+/// 安全副本的元信息（没有则为 null）。
+pub fn snapshot_info(data_dir: &Path) -> serde_json::Value {
+    let path = snapshot_path(data_dir);
+    let meta = match fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(_) => return serde_json::Value::Null,
+    };
+    let created_at = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let account_count = db::open_readonly(&path)
+        .ok()
+        .and_then(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get::<_, i64>(0))
+                .ok()
+        })
+        .unwrap_or(0);
+    serde_json::json!({
+        "exists": true,
+        "path": path.to_string_lossy(),
+        "size_bytes": meta.len(),
+        "created_at": created_at,
+        "account_count": account_count,
+    })
 }
 
 /// 校验一个文件是否是结构完整的 wormail 备份库。
@@ -231,9 +287,7 @@ pub fn summarize_backup(path: &Path) -> Result<serde_json::Value> {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let count = |sql: &str| -> Result<i64> {
-        Ok(conn.query_row(sql, [], |r| r.get(0))?)
-    };
+    let count = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
     let folders: Vec<serde_json::Value> = {
         let mut stmt = conn.prepare(
             "SELECT f.id, f.account_id, f.parent_id, f.name, f.type,
@@ -255,184 +309,124 @@ pub fn summarize_backup(path: &Path) -> Result<serde_json::Value> {
     let folder_count = count("SELECT COUNT(*) FROM folders")?;
     let message_count = count("SELECT COUNT(*) FROM messages WHERE is_deleted = 0")?;
     let attachment_count = count("SELECT COUNT(*) FROM attachments")?;
+    // 兼容 v1.0 老备份（没有通讯录表）
+    let has_table = |name: &str| -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )? > 0)
+    };
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap_or_else(|_| "unknown".to_string());
+    let has_contacts = has_table("contacts")?;
+    let has_contact_groups = has_table("contact_groups")?;
+    let contact_count = if has_table("contacts")? {
+        count("SELECT COUNT(*) FROM contacts")?
+    } else {
+        0
+    };
+    let contact_group_count = if has_table("contact_groups")? {
+        count("SELECT COUNT(*) FROM contact_groups")?
+    } else {
+        0
+    };
     let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
     Ok(serde_json::json!({
+        "journal_mode": journal_mode,
+        "has_contacts": has_contacts,
+        "has_contact_groups": has_contact_groups,
         "accounts": accounts,
         "account_count": accounts.len(),
         "folders": folders,
         "folder_count": folder_count,
         "message_count": message_count,
         "attachment_count": attachment_count,
+        "contact_count": contact_count,
+        "contact_group_count": contact_group_count,
         "size_bytes": size_bytes,
     }))
 }
 
-/// replace 恢复：关闭当前连接 → 替换数据库文件 → 重新打开。
-pub fn restore_replace(state: &AppState, src: &Path) -> Result<()> {
-    validate_backup(src)?;
-    let db_path = state.data_dir.join("wormail.db");
-    // 先把当前连接换成一个内存库以释放文件句柄
-    {
-        let mut guard = state.db.lock().unwrap();
-        *guard = db::open_in_memory()?;
+// ------------------------------- 文件夹导出 zip -------------------------------
+
+/// 去掉文件名里的非法字符，并限制长度。
+fn sanitize_name(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    let limited: String = cleaned.chars().take(80).collect();
+    if limited.is_empty() {
+        "未命名".to_string()
+    } else {
+        limited
     }
-    for suffix in ["", "-wal", "-shm"] {
-        let p = PathBuf::from(format!("{}{}", db_path.display(), suffix));
-        if p.exists() {
-            fs::remove_file(&p).with_context(|| format!("删除 {} 失败", p.display()))?;
-        }
-    }
-    fs::copy(src, &db_path)
-        .with_context(|| format!("复制备份到 {} 失败", db_path.display()))?;
-    state.reopen_db()?;
-    Ok(())
 }
 
-#[derive(Debug, Default, Clone, serde::Serialize)]
-pub struct MergeReport {
-    pub accounts_added: i64,
-    pub folders_added: i64,
-    pub messages_added: i64,
-    pub skipped_messages: i64,
-}
+/// 把某个文件夹「本级」的邮件（不含子文件夹）打包成 zip。
+/// 返回 (zip 文件名, 邮件数量)。
+pub fn export_folder_zip(conn: &Connection, folder_id: i64, out: &Path) -> Result<(String, usize)> {
+    let folder = queries::get_folder(conn, folder_id)?
+        .ok_or_else(|| anyhow!("文件夹 {folder_id} 不存在"))?;
+    let account = queries::get_account(conn, folder.account_id)?
+        .ok_or_else(|| anyhow!("账户 {} 不存在", folder.account_id))?;
+    let parent_name = match folder.parent_id {
+        Some(parent_id) => queries::get_folder(conn, parent_id)?.map(|f| f.name),
+        None => None,
+    };
 
-/// merge 恢复：按 email_address 匹配账户、按 name 匹配文件夹、按 message_id 去重。
-pub fn restore_merge(state: &AppState, src: &Path) -> Result<MergeReport> {
-    validate_backup(src)?;
-    let conn = state.db.lock().unwrap();
-    conn.execute(
-        "ATTACH DATABASE ?1 AS src",
-        [src.to_string_lossy().to_string()],
-    )?;
+    let mut parts = vec![account.email_address.clone()];
+    if let Some(parent) = parent_name {
+        parts.push(parent);
+    }
+    parts.push(folder.name.clone());
+    let zip_name = format!("{}.zip", sanitize_name(&parts.join("-")));
 
-    let tx = conn.unchecked_transaction()?;
-    let accounts_before: i64 = tx.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+    ensure_parent(out)?;
+    remove_if_exists(out)?;
 
-    // 1. 账户：缺失的补上（密码不迁移：跨机器密钥不同，无法解密）
-    tx.execute(
-        "INSERT INTO accounts (email_address, display_name, protocol, incoming_host, incoming_port,
-            incoming_ssl, outgoing_host, outgoing_port, outgoing_ssl, username, password_enc,
-            is_active, created_at, updated_at)
-         SELECT sa.email_address, sa.display_name, sa.protocol, sa.incoming_host, sa.incoming_port,
-            sa.incoming_ssl, sa.outgoing_host, sa.outgoing_port, sa.outgoing_ssl, sa.username, NULL,
-            sa.is_active, sa.created_at, sa.updated_at
-         FROM src.accounts sa
-         WHERE sa.email_address NOT IN (SELECT email_address FROM accounts)",
-        [],
-    )?;
-
-    // 2. 文件夹：按 (account, name) 匹配，缺失的补上
-    tx.execute(
-        "INSERT INTO folders (account_id, name, remote_path, type, unread_count, total_count, sort_order)
-         SELECT a.id, sf.name, sf.remote_path, sf.type, 0, 0, sf.sort_order
-         FROM src.folders sf
-         JOIN src.accounts sa ON sa.id = sf.account_id
-         JOIN accounts a ON a.email_address = sa.email_address
-         WHERE NOT EXISTS (
-            SELECT 1 FROM folders f WHERE f.account_id = a.id AND f.name = sf.name
-         )",
-        [],
-    )?;
-
-    let folders_before: i64 = tx.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0))?;
-
-    // 2.5 用源库的 parent 关系重建子文件夹层级
-    let parent_links: Vec<(String, String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT sa.email_address, sf.name, sp.name
-             FROM src.folders sf
-             JOIN src.folders sp ON sp.id = sf.parent_id
-             JOIN src.accounts sa ON sa.id = sf.account_id",
+    let messages: Vec<(Option<String>, Vec<u8>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT subject, raw_content FROM messages \
+             WHERE folder_id = ?1 AND is_deleted = 0 \
+             ORDER BY COALESCE(date_sent, 0) ASC, id ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        let rows = stmt.query_map([folder_id], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (email, name, parent_name) in parent_links {
-        tx.execute(
-            "UPDATE folders SET parent_id = (
-                SELECT p.id FROM folders p
-                JOIN accounts a ON a.id = p.account_id
-                WHERE a.email_address = ?1 AND p.name = ?3
-             )
-             WHERE name = ?2
-               AND account_id = (SELECT id FROM accounts WHERE email_address = ?1)",
-            rusqlite::params![email, name, parent_name],
-        )?;
+
+    let file = fs::File::create(out)
+        .with_context(|| format!("无法创建压缩包 {}", out.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    let mut count = 0usize;
+    for (subject, raw) in &messages {
+        let subject = subject.as_deref().unwrap_or("(无主题)");
+        let name = format!("{:04}-{}.eml", count + 1, sanitize_name(subject));
+        zip.start_file(name, options)?;
+        zip.write_all(raw)?;
+        count += 1;
     }
+    zip.finish()?;
+    Ok((zip_name, count))
+}
 
-    // 3. 邮件：按 (account, message_id) 去重；uid 置空避免唯一约束冲突
-    tx.execute(
-        "INSERT INTO messages (account_id, folder_id, message_id, uid, subject, from_addr, from_name,
-            to_addrs, cc_addrs, bcc_addrs, date_sent, date_received, body_text, body_html,
-            raw_content, size_bytes, has_attachments, is_read, is_starred, is_draft, is_deleted, source)
-         SELECT a.id, mf.id, sm.message_id, NULL, sm.subject, sm.from_addr, sm.from_name,
-            sm.to_addrs, sm.cc_addrs, sm.bcc_addrs, sm.date_sent, sm.date_received,
-            sm.body_text, sm.body_html, sm.raw_content, sm.size_bytes, sm.has_attachments,
-            sm.is_read, sm.is_starred, sm.is_draft, sm.is_deleted, sm.source
-         FROM src.messages sm
-         JOIN src.accounts sa ON sa.id = sm.account_id
-         JOIN accounts a ON a.email_address = sa.email_address
-         JOIN src.folders sf ON sf.id = sm.folder_id
-         JOIN folders mf ON mf.account_id = a.id AND mf.name = sf.name
-         WHERE sm.message_id IS NOT NULL
-           AND NOT EXISTS (
-              SELECT 1 FROM messages m WHERE m.account_id = a.id AND m.message_id = sm.message_id
-           )",
-        [],
-    )?;
-
-    let messages_added = tx.changes() as i64;
-
-    // 4. 附件：跟随已存在的邮件（按 message_id + part_index 去重）
-    tx.execute(
-        "INSERT INTO attachments (message_id, filename, content_type, size_bytes, content_id, part_index)
-         SELECT mm.id, satt.filename, satt.content_type, satt.size_bytes, satt.content_id, satt.part_index
-         FROM src.attachments satt
-         JOIN src.messages sm ON sm.id = satt.message_id
-         JOIN src.accounts sa ON sa.id = sm.account_id
-         JOIN accounts a ON a.email_address = sa.email_address
-         JOIN messages mm ON mm.account_id = a.id AND mm.message_id = sm.message_id
-         WHERE NOT EXISTS (
-            SELECT 1 FROM attachments ma WHERE ma.message_id = mm.id AND ma.part_index = satt.part_index
-         )",
-        [],
-    )?;
-
-    let folders_after: i64 = tx.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0))?;
-    let accounts_after: i64 = tx.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
-    let accounts_added = accounts_after - accounts_before;
-    let skipped_messages: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM src.messages sm
-         JOIN src.accounts sa ON sa.id = sm.account_id
-         JOIN accounts a ON a.email_address = sa.email_address
-         WHERE sm.message_id IS NOT NULL
-           AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = a.id AND m.message_id = sm.message_id)",
-        [],
-        |r| r.get(0),
-    )?;
-
-    tx.commit()?;
-    conn.execute("DETACH DATABASE src", [])?;
-
-    // 重算所有文件夹计数
-    let folder_rows: Vec<i64> = {
-        let mut stmt = conn.prepare("SELECT id FROM folders")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for id in folder_rows {
-        crate::db::queries::recalc_folder_counts(&conn, id)?;
-    }
-    // 合并进来的账户同样补齐系统文件夹
-    crate::db::queries::ensure_default_folders(&conn)?;
-
-    Ok(MergeReport {
-        accounts_added,
-        folders_added: folders_after - folders_before,
-        messages_added,
-        skipped_messages,
-    })
+/// 只数一下备份里的账户数量（用于拦截“恢复成空库”）。
+pub fn backup_account_count(path: &Path) -> Result<i64> {
+    let conn = db::open_readonly(path)?;
+    Ok(conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?)
 }

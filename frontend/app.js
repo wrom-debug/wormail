@@ -47,6 +47,8 @@ const ICON_PATHS = {
   trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/>',
   junk: '<path d="M4 4h16v16H4z"/><path d="m4 4 16 16M20 4 4 20"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  key: '<path d="M2.6 17.4A2 2 0 0 0 2 18.8V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.2a2 2 0 0 0 1.4-.6l.8-.8a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".6" fill="currentColor"/>',
+  alert: '<path d="m21.7 18-8-14a2 2 0 0 0-3.5 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
 };
 
 const FOLDER_ICON_BY_TYPE = { inbox: 'inbox', drafts: 'drafts', sent: 'sent', trash: 'trash', junk: 'junk' };
@@ -99,13 +101,14 @@ function toggleAccount(accountId) {
 }
 
 let toastTimer = null;
-function toast(message, isError = false) {
+function toast(message, isError = false, durationMs = 0) {
   const box = $('toast');
   box.textContent = message;
   box.className = 'toast' + (isError ? ' error' : '');
   box.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { box.hidden = true; }, isError ? 6000 : 3200);
+  const duration = durationMs || (isError ? 6000 : 3200);
+  toastTimer = setTimeout(() => { box.hidden = true; }, duration);
 }
 
 function fmtDate(unix) {
@@ -220,6 +223,7 @@ function renderSidebar() {
 
   for (const account of state.accounts) {
     const collapsed = state.collapsedAccounts.has(account.id);
+    const needsPassword = !account.has_password && account.protocol !== 'local';
     const block = el('div', { class: 'account' });
     block.append(el('div', { class: 'account-head' }, [
       el('button', {
@@ -227,6 +231,19 @@ function renderSidebar() {
         title: collapsed ? '展开文件夹' : '折叠文件夹',
         onclick: (event) => { event.stopPropagation(); toggleAccount(account.id); },
       }, collapsed ? '▸' : '▾'),
+      needsPassword
+        ? el('span', {
+            class: 'key-alert',
+            title: '该账户没有可用密码，请点此重新填写',
+            onclick: (event) => { event.stopPropagation(); openAccountForm(account); },
+          }, iconSvg('key', 'key-alert-icon'))
+        : (account.last_error
+          ? el('span', {
+              class: 'key-alert',
+              title: `最近连接失败（${fmtFullDate(account.last_error_at) || '时间未知'}）：${account.last_error}\n点击重新测试连接`,
+              onclick: (event) => { event.stopPropagation(); testAccount(account); },
+            }, iconSvg('alert', 'key-alert-icon'))
+          : null),
       el('div', {
         class: 'account-email',
         title: `${account.email_address}${account.protocol ? ' · ' + account.protocol : ''}`,
@@ -276,7 +293,14 @@ function renderFolderTree(container, account, parentId, depth) {
       folderIcon(folder),
       el('div', { class: 'folder-name' }, folder.name),
       el('div', { class: 'folder-right' }, [
-        el('span', { class: 'badge' + (folder.unread_count ? '' : ' zero') }, String(folder.unread_count)),
+        el('span', {
+          class: 'count-pill',
+          title: `共 ${folder.total_count || 0} 封 · 已读 ${Math.max(0, (folder.total_count || 0) - (folder.unread_count || 0))} · 未读 ${folder.unread_count || 0}`,
+        }, String(Math.max(0, (folder.total_count || 0) - (folder.unread_count || 0)))),
+        el('span', {
+          class: 'badge' + (folder.unread_count ? '' : ' zero'),
+          title: `未读 ${folder.unread_count || 0} 封`,
+        }, String(folder.unread_count || 0)),
         el('button', {
           class: 'ghost folder-more',
           title: '更多操作',
@@ -337,7 +361,7 @@ function openFolderMenu(event, account, folder) {
   addItem('新建子文件夹', () => openFolderDialog('create', account, folder.id));
   addItem('重命名', () => openFolderDialog('rename', account, folder));
   addItem('全部标记已读', () => markFolderRead(folder));
-  addItem('导出 .eml…', () => exportFolderEml(folder));
+  addItem('导出为压缩包…', () => exportFolderZip(folder));
   addItem('删除所有邮件', () => clearFolderMessages(folder), { danger: true });
   addItem('删除', () => removeFolder(folder), {
     danger: true,
@@ -395,65 +419,39 @@ async function removeFolder(folder) {
   } catch (err) { toast(err.message, true); }
 }
 
-function emlFileName(msg) {
-  const date = msg.date_sent ? new Date(msg.date_sent * 1000) : new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
-    + `-${pad(date.getHours())}${pad(date.getMinutes())}`;
-  const subject = (msg.subject || 'no-subject')
-    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
-    .slice(0, 60);
-  return `${stamp}-${subject}-${msg.id}.eml`;
+function filenameFromDisposition(header, fallback) {
+  if (!header) return fallback;
+  const star = header.match(/filename\*=UTF-8''([^;]+)/i);
+  if (star) {
+    try { return decodeURIComponent(star[1].trim()); } catch (_) { /* 忽略 */ }
+  }
+  const plain = header.match(/filename="([^"]+)"/i);
+  return plain ? plain[1] : fallback;
 }
 
-async function fetchAllFolderMessages(folderId) {
-  const pageSize = 200;
-  const all = [];
-  let page = 1;
-  for (;;) {
-    const data = await api(`/api/messages?folder_id=${folderId}&page=${page}&page_size=${pageSize}`);
-    all.push(...data.items);
-    if (!data.items.length || all.length >= data.total) break;
-    page += 1;
-  }
-  return all;
-}
-
-/// 把文件夹内所有邮件导出为 .eml（浏览器选择目录，逐个写入）
-async function exportFolderEml(folder) {
-  if (typeof window.showDirectoryPicker !== 'function') {
-    toast('当前浏览器不支持选择文件夹，请使用 Chrome / Edge', true);
-    return;
-  }
-  let dir;
+/// 把当前文件夹「本级」邮件打包成 zip 下载（不含子文件夹）
+async function exportFolderZip(folder) {
+  closeFolderMenu();
+  toast(`正在打包「${folder.name}」…`);
   try {
-    dir = await window.showDirectoryPicker({ mode: 'readwrite' });
-  } catch (err) {
-    if (err.name !== 'AbortError') toast(err.message, true);
-    return;
-  }
-
-  try {
-    const messages = await fetchAllFolderMessages(folder.id);
-    if (!messages.length) {
-      toast('该文件夹没有邮件');
-      return;
+    const response = await fetch(`/api/folders/${folder.id}/export.zip`);
+    if (!response.ok) {
+      let message = response.statusText;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch (_) { /* 非 JSON 错误体 */ }
+      throw new Error(message);
     }
-    let done = 0;
-    for (const message of messages) {
-      const response = await fetch(`/api/messages/${message.id}/raw`);
-      if (!response.ok) continue;
-      const blob = await response.blob();
-      const handle = await dir.getFileHandle(emlFileName(message), { create: true });
-      const writable = await handle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-      done += 1;
-      if (done % 20 === 0) toast(`正在导出 ${done}/${messages.length}…`);
-    }
-    toast(`已导出 ${done} 封 .eml 到「${dir.name}」`);
+    const name = filenameFromDisposition(
+      response.headers.get('content-disposition'),
+      `${folder.name}.zip`,
+    );
+    const blob = await response.blob();
+    await saveBlobTo(blob, null, name);
+    toast(`已导出「${name}」（仅当前文件夹本级邮件）`);
   } catch (err) {
-    toast(`导出失败：${err.message}`, true);
+    toast(err.message, true);
   }
 }
 
@@ -1032,9 +1030,13 @@ function renderAccountsModal() {
     list.append(el('div', { class: 'account-row' }, [
       el('div', { class: 'account-row-main' }, [
         el('div', { class: 'account-row-name' }, account.display_name || account.email_address),
-        el('div', { class: 'account-row-meta' },
+        el('div', {
+          class: 'account-row-meta',
+          title: account.last_error || '',
+        },
           `${account.email_address} · ${account.protocol}` +
           (account.has_password ? ' · 已保存密码' : ' · 未保存密码') +
+          (account.last_error ? ' · 连接异常' : '') +
           (account.is_active ? '' : ' · 已停用')),
       ]),
       el('div', { class: 'account-row-actions' }, [
@@ -1227,15 +1229,33 @@ async function syncAccount(account) {
   }, 700);
 }
 
+function accountErrorAdvice(kind, message) {
+  if (kind === 'key') return '本机密钥与保存的密码不匹配，请重新填写密码/授权码。';
+  if (kind === 'auth') return '认证失败：请检查密码；QQ / 163 / 126 等邮箱要填「授权码」，不是登录密码。';
+  if (kind === 'network') return '连接失败：请检查收件/发件服务器地址、端口和 SSL 设置。';
+  return message || '连接失败';
+}
+
 async function testAccount(account) {
   toast('正在测试连接…');
   try {
     const result = await api(`/api/accounts/${account.id}/test`, { method: 'POST', body: '{}' });
     const incoming = result.incoming || {};
     const outgoing = result.outgoing || {};
-    const text = `收件：${incoming.ok ? '正常' : incoming.message} ；发件：${outgoing.ok ? '正常' : outgoing.message}`;
-    toast(text, !result.ok);
-  } catch (err) { toast(err.message, true); }
+    await loadAccounts(); // 刷新红钥匙 / 警告图标
+
+    if (result.ok) {
+      toast(`连接正常：${account.email_address}`);
+      return;
+    }
+    const failed = incoming.ok ? outgoing : incoming;
+    const advice = result.advice || accountErrorAdvice(failed.kind, failed.message);
+    toast(
+      `${account.email_address} 连接异常\n${advice}` + (failed.message ? `\n\n${failed.message}` : ''),
+      true,
+      10000,
+    );
+  } catch (err) { toast(err.message, true, 10000); }
 }
 
 function openAccountForm(account) {
@@ -1278,11 +1298,12 @@ $('acc-submit').addEventListener('click', async () => {
   if (!payload.email_address) { toast('请填写邮箱地址', true); return; }
 
   try {
+    let saved;
     if (editing) {
-      await api(`/api/accounts/${editing.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+      saved = await api(`/api/accounts/${editing.id}`, { method: 'PUT', body: JSON.stringify(payload) });
       toast('用户已更新');
     } else {
-      await api('/api/accounts', { method: 'POST', body: JSON.stringify(payload) });
+      saved = await api('/api/accounts', { method: 'POST', body: JSON.stringify(payload) });
       toast('用户已创建');
     }
     closeModal('modal-account');
@@ -1290,6 +1311,11 @@ $('acc-submit').addEventListener('click', async () => {
     await loadAccounts();
     renderAccountsModal();
     openModal('modal-accounts');
+
+    // 保存后自动跑一次连接测试：失败只提示，不回滚保存
+    if (saved && saved.protocol !== 'local' && saved.has_password) {
+      testAccount(saved);
+    }
   } catch (err) { toast(err.message, true); }
 });
 
@@ -2222,48 +2248,11 @@ const BACKUP_TYPES = [{
 
 $('set-export').addEventListener('click', () => {
   closeModal('modal-settings');
-  $('exp-mode').onchange = () => {
-    $('exp-tree').hidden = $('exp-mode').value !== 'selective';
-    if (!$('exp-tree').hidden) renderExportTree();
-  };
-  $('exp-tree').hidden = $('exp-mode').value !== 'selective';
-  renderExportTree();
   $('exp-progress').hidden = true;
   $('exp-progress-fill').style.width = '0%';
   $('exp-progress-text').textContent = '';
   openModal('modal-export');
 });
-
-function renderExportTree() {
-  const tree = $('exp-tree');
-  tree.replaceChildren();
-  for (const account of state.accounts) {
-    tree.append(el('div', { class: 'tree-account' }, [
-      el('label', { style: 'padding-left:0; font-weight:600' }, [
-        el('input', { type: 'checkbox', checked: true, 'data-account': String(account.id) }),
-        account.display_name || account.email_address,
-      ]),
-    ]));
-    for (const folder of sortedFolders(account.id)) {
-      tree.append(el('label', {}, [
-        el('input', { type: 'checkbox', 'data-folder': String(folder.id) }),
-        `${folder.name}（${folder.total_count}）`,
-      ]));
-    }
-  }
-}
-
-function collectExportSelection() {
-  if ($('exp-mode').value !== 'selective') return null;
-  const accountIds = [];
-  const folderIds = [];
-  for (const node of $('exp-tree').querySelectorAll('input[type=checkbox]')) {
-    if (!node.checked) continue;
-    if (node.dataset.account) accountIds.push(Number(node.dataset.account));
-    if (node.dataset.folder) folderIds.push(Number(node.dataset.folder));
-  }
-  return { account_ids: accountIds, folder_ids: folderIds };
-}
 
 function setExportProgress(percent, text) {
   $('exp-progress').hidden = false;
@@ -2289,11 +2278,6 @@ async function saveBlobTo(blob, handle, fallbackName) {
 
 // 「选择保存位置并导出」：选位置与导出合在这一个按钮里
 $('exp-pick').addEventListener('click', async () => {
-  const selection = collectExportSelection();
-  if (selection && !selection.account_ids.length && !selection.folder_ids.length) {
-    toast('请至少选择一个文件夹', true);
-    return;
-  }
   const fileName = suggestedBackupName();
 
   let handle = null;
@@ -2310,11 +2294,7 @@ $('exp-pick').addEventListener('click', async () => {
     $('exp-progress').hidden = false;
     setExportProgress(0, '正在导出…');
 
-    const response = await fetch('/api/export/snapshot', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ selection }),
-    });
+    const response = await fetch('/api/export/snapshot', { method: 'POST' });
     if (!response.ok) {
       let message = response.statusText;
       try {
@@ -2357,21 +2337,16 @@ $('exp-pick').addEventListener('click', async () => {
 // ---------------------------------------------------------------- 恢复备份
 
 let backupToken = null;
+let backupSummary = null;
 
 $('set-backup').addEventListener('click', () => {
   closeModal('modal-settings');
   backupToken = null;
+  backupSummary = null;
   $('bak-file').textContent = '未选择';
   $('bak-preview').hidden = true;
   $('bak-input').value = '';
-  $('bak-advanced').checked = false;
-  $('bak-advanced-panel').hidden = true;
-  $('bak-mode').value = 'merge';
   openModal('modal-backup');
-});
-
-$('bak-advanced').addEventListener('change', () => {
-  $('bak-advanced-panel').hidden = !$('bak-advanced').checked;
 });
 
 $('bak-pick').addEventListener('click', () => $('bak-input').click());
@@ -2381,6 +2356,7 @@ $('bak-input').addEventListener('change', async (event) => {
   if (!file) return;
 
   backupToken = null;
+  backupSummary = null;
   $('bak-file').textContent = `${file.name}（${fmtSize(file.size)}）`;
   $('bak-preview').hidden = false;
   $('bak-preview').replaceChildren(el('div', { class: 'hint' }, '正在读取备份内容…'));
@@ -2399,6 +2375,7 @@ $('bak-input').addEventListener('change', async (event) => {
     }
     const summary = await response.json();
     backupToken = summary.token;
+    backupSummary = summary;
     renderBackupPreview(summary);
   } catch (err) {
     $('bak-preview').replaceChildren(el('div', { class: 'hint' }, `无法读取备份：${err.message}`));
@@ -2408,7 +2385,8 @@ $('bak-input').addEventListener('change', async (event) => {
 function renderBackupPreview(summary) {
   const box = $('bak-preview');
   const summaryLine = `账户 ${summary.account_count} 个 · 文件夹 ${summary.folder_count} 个 · ` +
-    `邮件 ${summary.message_count} 封 · 附件 ${summary.attachment_count} 个 · 文件 ${fmtSize(summary.size_bytes)}`;
+    `邮件 ${summary.message_count} 封 · 附件 ${summary.attachment_count} 个 · ` +
+    `联系人 ${summary.contact_count || 0} 个 · 文件 ${fmtSize(summary.size_bytes)}`;
 
   const folders = summary.folders || [];
   const byParent = new Map();
@@ -2441,46 +2419,95 @@ function renderBackupPreview(summary) {
     tree.append(group);
   }
 
+  const warnings = [];
+  if (summary.journal_mode === 'wal') {
+    warnings.push('这个文件像是直接从 data/wormail.db 复制的数据库（WAL 模式），可能缺少 -wal 文件里的最新数据。建议改用应用内「导出备份」生成的文件。');
+  }
+  if (summary.has_contacts === false) {
+    warnings.push('这是旧版本备份：里面没有通讯录表，恢复后通讯录会为空。');
+  }
+  if ((summary.account_count || 0) === 0) {
+    warnings.push('备份里没有任何账户，恢复会清空当前全部账户。');
+  } else if ((summary.account_count || 0) < state.accounts.length) {
+    warnings.push(`备份里的账户比当前少（备份 ${summary.account_count} 个，当前 ${state.accounts.length} 个），恢复后多出来的账户会消失。`);
+  }
+  if ((summary.contact_count || 0) < state.contacts.length) {
+    warnings.push(`备份里的联系人比当前少（备份 ${summary.contact_count || 0} 个，当前 ${state.contacts.length} 个），恢复后多出来的联系人会消失。`);
+  }
+
   box.replaceChildren(
     el('h4', {}, '将恢复的内容'),
     el('div', {}, summaryLine),
+    el('div', { class: 'hint-block' },
+      `当前：${state.accounts.length} 个账户 · ${state.contacts.length} 个联系人`),
     tree,
   );
+  for (const text of warnings) {
+    box.append(el('div', { class: 'hint-block danger-hint' }, `⚠ ${text}`));
+  }
+}
+
+/// 恢复 / 撤销之后的统一收尾：刷新界面 + 提示需要重填密码的账户
+async function afterRestore(result, prefix) {
+  state.currentAccountId = null;
+  state.currentFolderId = null;
+  state.currentMessageId = null;
+  renderSidebar();
+  renderReader(null);
+  renderList();
+  await loadAccounts();
+  await loadContacts();
+
+  const required = (result && result.password_required) || [];
+  if (required.length) {
+    toast(`${prefix}。以下 ${required.length} 个账户需要重新填写密码/授权码：${required.join('、')}`, true);
+    renderAccountsModal();
+    openModal('modal-accounts');
+    const first = state.accounts.find((account) => required.includes(account.email_address));
+    if (first) openAccountForm(first);
+  } else {
+    toast(prefix);
+  }
 }
 
 $('bak-submit').addEventListener('click', async () => {
-  const advanced = $('bak-advanced').checked;
-  const mode = advanced ? $('bak-mode').value : 'merge';
-
-  if (!backupToken) {
+  if (!backupToken || !backupSummary) {
     toast('请先选择备份文件', true);
     return;
   }
-  if (mode === 'replace' && !confirm('替换会清空当前数据库（现有数据全部丢失），确定继续？')) return;
+
+  const summary = backupSummary;
+  const backupAccounts = summary.account_count || 0;
+  const backupContacts = summary.contact_count || 0;
+  let allowEmpty = false;
+
+  if (backupAccounts === 0) {
+    const answer = prompt(
+      '备份里没有任何账户，恢复会清空当前全部账户、邮件和通讯录。\n' +
+      '如果确认要恢复成空库，请输入「清空」两个字：',
+    );
+    if (answer !== '清空') return;
+    allowEmpty = true;
+  }
+
+  const message = [
+    '恢复会用备份替换当前全部数据：',
+    `当前：${state.accounts.length} 个账户 · ${state.contacts.length} 个联系人`,
+    `备份：${backupAccounts} 个账户 · ${backupContacts} 个联系人`,
+    '',
+    '恢复前会自动保存一份安全副本，可一键撤销。确定继续？',
+  ].join('\n');
+  if (!confirm(message)) return;
 
   try {
     const result = await api('/api/import/backup/apply', {
       method: 'POST',
-      body: JSON.stringify({ token: backupToken, mode }),
+      body: JSON.stringify({ token: backupToken, allow_empty: allowEmpty }),
     });
     closeModal('modal-backup');
     backupToken = null;
-
-    if (result.mode === 'merge') {
-      const report = result.report || {};
-      toast(`合并完成：新增账户 ${report.accounts_added}，文件夹 ${report.folders_added}，` +
-        `邮件 ${report.messages_added}，跳过重复 ${report.skipped_messages}；` +
-        '恢复的账户密码需重新填写（备份不含本机密钥）');
-    } else {
-      toast('已用备份替换当前数据库；账户密码需重新填写（备份不含本机密钥）');
-    }
-
-    state.currentAccountId = null;
-    state.currentFolderId = null;
-    state.currentMessageId = null;
-    renderReader(null);
-    await loadAccounts();
-    await loadMessages();
+    backupSummary = null;
+    await afterRestore(result, '已用备份替换当前数据');
   } catch (err) {
     toast(err.message, true);
   }
@@ -2541,8 +2568,51 @@ function renderThemeOptions(selected) {
   }
 }
 
+async function loadRestorePoint() {
+  const box = $('set-restore-point');
+  const button = $('set-undo');
+  try {
+    const point = await api('/api/backups/restore-point');
+    if (!point || !point.exists) {
+      box.textContent = '暂无安全副本（每次恢复备份前会自动生成一份）。';
+      button.disabled = true;
+      return;
+    }
+    const when = fmtFullDate(point.created_at) || '未知时间';
+    if ((point.account_count || 0) === 0) {
+      box.textContent = `最近的安全副本：${when} · ${fmtSize(point.size_bytes)} · 空库`;
+      box.append(el('div', { class: 'hint-block danger-hint' },
+        '⚠ 这个安全副本里没有任何账户，撤销会把当前数据清空，已禁用撤销。'));
+      button.disabled = true;
+      return;
+    }
+    box.textContent = `最近的安全副本：${when} · ${fmtSize(point.size_bytes)} · ${point.account_count} 个账户`;
+    button.disabled = false;
+  } catch (err) {
+    box.textContent = `读取安全副本失败：${err.message}`;
+    button.disabled = true;
+  }
+}
+
+$('set-undo').addEventListener('click', async () => {
+  const info = $('set-restore-point').textContent;
+  if (!confirm(`一键撤销会把当前数据换成安全副本的状态：\n${info}\n\n当前数据会变成新的安全副本，可以再切回来。确定继续？`)) {
+    return;
+  }
+  try {
+    $('set-undo').disabled = true;
+    const result = await api('/api/backups/undo', { method: 'POST' });
+    closeModal('modal-settings');
+    await afterRestore(result, '已撤销恢复');
+  } catch (err) {
+    toast(err.message, true);
+    await loadRestorePoint();
+  }
+});
+
 $('btn-settings').addEventListener('click', async () => {
   renderThemeOptions(currentTheme());
+  loadRestorePoint();
   try {
     const settings = await api('/api/settings');
     const value = String(settings.pop3_interval_minutes || '0');

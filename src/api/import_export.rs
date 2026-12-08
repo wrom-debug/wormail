@@ -8,9 +8,7 @@ use axum::Json;
 use serde_json::json;
 
 use crate::db::queries;
-use crate::models::{
-    BackupRequest, ExportRequest, ImportFilesRequest, ImportFolderRequest, TaskStatus,
-};
+use crate::models::{ImportFilesRequest, ImportFolderRequest, TaskStatus};
 use crate::AppState;
 
 use super::error::{ApiError, ApiResult};
@@ -231,83 +229,36 @@ pub async fn task_status(
         .ok_or_else(|| ApiError::not_found(format!("任务 {id} 不存在")))
 }
 
-pub async fn export_full(
-    State(state): State<SharedState>,
-    Json(req): Json<ExportRequest>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let out = PathBuf::from(&req.output_path);
+/// 生成全量备份快照并以流式响应下载（不在内存里缓冲整库）。
+pub async fn export_snapshot(State(state): State<SharedState>) -> ApiResult<Response> {
     let state_bg = Arc::clone(&state);
-    let out_path = out.clone();
-    tokio::task::spawn_blocking(move || {
+    let path = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
         let conn = state_bg.db.lock().unwrap();
-        crate::export::export_full(&conn, &out_path)
+        let path = tmp_dir(&state_bg).join(format!("{}.db", unique_name("export")));
+        crate::export::export_full(&conn, &path)?;
+        Ok(path)
     })
     .await
     .map_err(|e| ApiError::internal(format!("导出线程异常: {e}")))??;
 
-    Ok(Json(json!({
-        "mode": "full",
-        "output_path": out.to_string_lossy(),
-    })))
+    stream_file(path, "wormail-backup.db", "application/octet-stream").await
 }
 
-pub async fn export_selective(
-    State(state): State<SharedState>,
-    Json(req): Json<ExportRequest>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let selection = req.selection.clone().unwrap_or_default();
-    if selection.account_ids.is_empty() && selection.folder_ids.is_empty() {
-        return Err(ApiError::bad_request("请至少选择一个文件夹"));
-    }
-    let out = PathBuf::from(&req.output_path);
-    let state_bg = Arc::clone(&state);
-    let out_path = out.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = state_bg.db.lock().unwrap();
-        crate::export::export_selective(&conn, &out_path, &selection)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("导出线程异常: {e}")))??;
-
-    Ok(Json(json!({
-        "mode": "selective",
-        "output_path": out.to_string_lossy(),
-    })))
+/// 安全副本信息（没有则为 null）。
+pub async fn restore_point(State(state): State<SharedState>) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(crate::export::snapshot_info(&state.data_dir)))
 }
 
-/// 备份恢复：mode = replace | merge
-pub async fn import_backup(
-    State(state): State<SharedState>,
-    Json(req): Json<BackupRequest>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let mode = req
-        .mode
-        .clone()
-        .unwrap_or_else(|| "merge".to_string());
-    if !matches!(mode.as_str(), "replace" | "merge") {
-        return Err(ApiError::bad_request("mode 必须是 replace 或 merge"));
-    }
-    let src = PathBuf::from(&req.path);
-    // 先校验备份文件，非法输入返回 400 而不是 500
-    crate::export::validate_backup(&src)
-        .map_err(|e| ApiError::bad_request(format!("备份文件无效: {e:#}")))?;
+/// 一键撤销：把安全副本换回主库。
+pub async fn restore_undo(State(state): State<SharedState>) -> ApiResult<Json<serde_json::Value>> {
     let state_bg = Arc::clone(&state);
-    let mode_bg = mode.clone();
-
-    let response = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
-        crate::export::validate_backup(&src)?;
-        if mode_bg == "replace" {
-            crate::export::restore_replace(&state_bg, &src)?;
-            Ok(json!({ "mode": "replace", "restored": true }))
-        } else {
-            let report = crate::export::restore_merge(&state_bg, &src)?;
-            Ok(json!({ "mode": "merge", "report": report }))
-        }
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("恢复线程异常: {e}")))??;
-
-    Ok(Json(response))
+    let outcome = tokio::task::spawn_blocking(move || crate::export::undo_restore(&state_bg))
+        .await
+        .map_err(|e| ApiError::internal(format!("撤销线程异常: {e}")))??;
+    Ok(Json(json!({
+        "restored": true,
+        "password_required": outcome.password_required,
+    })))
 }
 
 fn unique_name(prefix: &str) -> String {
@@ -318,50 +269,83 @@ fn unique_name(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos}", std::process::id())
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct SnapshotRequest {
-    #[serde(default)]
-    pub selection: Option<crate::models::Selection>,
-}
-
-/// 生成备份快照并直接返回字节，供浏览器保存到用户选择的位置。
-pub async fn export_snapshot(
-    State(state): State<SharedState>,
-    Json(req): Json<SnapshotRequest>,
-) -> ApiResult<Response> {
-    let selection = req.selection;
-    if let Some(sel) = &selection {
-        if sel.account_ids.is_empty() && sel.folder_ids.is_empty() {
-            return Err(ApiError::bad_request("请至少选择一个文件夹"));
+fn tmp_dir(state: &AppState) -> PathBuf {
+    let dir = state.data_dir.join("tmp");
+    let _ = std::fs::create_dir_all(&dir);
+    // 顺手清理 1 小时前的临时文件（流式响应结束后不一定能及时删）
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(3600))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if modified < cutoff {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
         }
     }
-    let state_bg = Arc::clone(&state);
+    dir
+}
 
-    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+/// 把磁盘文件流式写回浏览器。
+async fn stream_file(
+    path: PathBuf,
+    filename: &str,
+    content_type: &str,
+) -> ApiResult<Response> {
+    use tokio_util::io::ReaderStream;
+
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| ApiError::internal(format!("打开导出文件失败: {e}")))?;
+    let size = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .map_err(|e| ApiError::internal(format!("读取导出文件大小失败: {e}")))?;
+    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let body = axum::body::Body::from_stream(stream);
+
+    // 传输结束后删掉临时文件（Unix 上即使还在读，删除也不影响已打开的句柄）
+    let cleanup = path.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        let _ = tokio::fs::remove_file(&cleanup).await;
+    });
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                crate::api::messages::attachment_disposition(filename),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// 把某个文件夹（仅本级，不含子文件夹）导出成 zip 压缩包并下载。
+pub async fn export_folder_zip(
+    State(state): State<SharedState>,
+    Path(folder_id): Path<i64>,
+) -> ApiResult<Response> {
+    let state_bg = Arc::clone(&state);
+    let (path, zip_name) = tokio::task::spawn_blocking(move || -> anyhow::Result<(PathBuf, String)> {
         let conn = state_bg.db.lock().unwrap();
-        let path = state_bg.data_dir.join(format!("{}.db", unique_name("export-snapshot")));
-        let result = match &selection {
-            None => crate::export::export_full(&conn, &path),
-            Some(sel) => crate::export::export_selective(&conn, &path, sel),
-        };
-        let data = result.and_then(|_| std::fs::read(&path).map_err(Into::into));
-        let _ = std::fs::remove_file(&path);
-        data
+        let path = tmp_dir(&state_bg).join(format!("{}.zip", unique_name("folder")));
+        let (name, _count) = crate::export::export_folder_zip(&conn, folder_id, &path)?;
+        Ok((path, name))
     })
     .await
     .map_err(|e| ApiError::internal(format!("导出线程异常: {e}")))??;
 
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"wormail-backup.db\"".to_string(),
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    stream_file(path, &zip_name, "application/zip").await
 }
 
 /// 上传备份文件，返回内容摘要（用于恢复前预览），并把文件暂存到服务端。
@@ -369,37 +353,67 @@ pub async fn backup_inspect(
     State(state): State<SharedState>,
     mut multipart: Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let mut uploaded: Option<(String, Vec<u8>)> = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("上传内容解析失败: {e}")))?
-    {
-        if field.name() == Some("file") {
-            let name = field
-                .file_name()
-                .unwrap_or("backup.db")
-                .to_string();
-            let data = field
-                .bytes()
-                .await
-                .map_err(|e| ApiError::bad_request(format!("读取备份文件失败: {e}")))?;
-            uploaded = Some((name, data.to_vec()));
-        } else {
-            let _ = field.bytes().await;
-        }
-    }
-    let (file_name, data) = uploaded.ok_or_else(|| ApiError::bad_request("没有收到备份文件"))?;
-
     let dir = state.data_dir.join("backup-tmp");
     std::fs::create_dir_all(&dir)
         .map_err(|e| ApiError::internal(format!("创建临时目录失败: {e}")))?;
     let token = format!("{}.db", unique_name("backup"));
     let path = dir.join(&token);
-    std::fs::write(&path, &data)
-        .map_err(|e| ApiError::internal(format!("保存备份失败: {e}")))?;
 
-    match crate::export::summarize_backup(&path) {
+    let mut file_name = String::from("backup.db");
+    let mut got_file = false;
+    let mut file = tokio::fs::File::create(&path)
+        .await
+        .map_err(|e| ApiError::internal(format!("创建临时文件失败: {e}")))?;
+
+    // 边收边写盘，避免把整个备份读进内存
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("上传内容解析失败: {e}")))?
+    {
+        if field.name() != Some("file") {
+            while field
+                .chunk()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("读取上传内容失败: {e}")))?
+                .is_some()
+            {}
+            continue;
+        }
+        got_file = true;
+        file_name = field.file_name().unwrap_or("backup.db").to_string();
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("读取备份文件失败: {e}")))?
+        {
+            use tokio::io::AsyncWriteExt;
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ApiError::internal(format!("写入备份失败: {e}")))?;
+        }
+    }
+    {
+        use tokio::io::AsyncWriteExt;
+        file.flush()
+            .await
+            .map_err(|e| ApiError::internal(format!("写入备份失败: {e}")))?;
+    }
+    drop(file);
+
+    if !got_file {
+        let _ = std::fs::remove_file(&path);
+        return Err(ApiError::bad_request("没有收到备份文件"));
+    }
+
+    let result = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || crate::export::summarize_backup(&path)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("备份解析线程异常: {e}")))?;
+
+    match result {
         Ok(mut summary) => {
             summary["token"] = json!(token);
             summary["file_name"] = json!(file_name);
@@ -415,11 +429,12 @@ pub async fn backup_inspect(
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct BackupApplyRequest {
     pub token: String,
+    /// 备份里一个账户都没有时，必须显式允许才会清空当前数据
     #[serde(default)]
-    pub mode: Option<String>,
+    pub allow_empty: bool,
 }
 
-/// 使用已上传（inspected）的备份执行 replace / merge 恢复。
+/// 使用已上传（inspected）的备份执行全量替换恢复。
 pub async fn backup_apply(
     State(state): State<SharedState>,
     Json(req): Json<BackupApplyRequest>,
@@ -433,34 +448,45 @@ pub async fn backup_apply(
     if !safe {
         return Err(ApiError::bad_request("非法的备份 token"));
     }
-    let mode = req.mode.clone().unwrap_or_else(|| "merge".to_string());
-    if !matches!(mode.as_str(), "replace" | "merge") {
-        return Err(ApiError::bad_request("mode 必须是 replace 或 merge"));
-    }
 
     let path = state.data_dir.join("backup-tmp").join(token);
     if !path.exists() {
         return Err(ApiError::not_found("备份已过期，请重新选择文件"));
     }
 
+    // 拦截“空库覆盖”：备份里没有账户时默认拒绝
+    let account_count = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || crate::export::backup_account_count(&path))
+            .await
+            .map_err(|e| ApiError::internal(format!("备份检查线程异常: {e}")))?
+            .map_err(|e| ApiError::bad_request(format!("无法读取备份账户信息: {e}")))? 
+    };
+    if account_count == 0 && !req.allow_empty {
+        return Err(ApiError::bad_request(
+            "备份里没有任何账户，已拒绝覆盖（这会把当前数据清空）。如果确实要恢复成空库，请在预览里确认。",
+        ));
+    }
+
     let state_bg = Arc::clone(&state);
     let path_bg = path.clone();
-    let mode_bg = mode.clone();
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
-        crate::export::validate_backup(&path_bg)?;
-        if mode_bg == "replace" {
-            crate::export::restore_replace(&state_bg, &path_bg)?;
-            Ok(json!({ "mode": "replace", "restored": true }))
-        } else {
-            let report = crate::export::restore_merge(&state_bg, &path_bg)?;
-            Ok(json!({ "mode": "merge", "report": report }))
-        }
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<crate::export::RestoreOutcome> {
+        crate::export::restore_replace(&state_bg, &path_bg)
     })
     .await
     .map_err(|e| ApiError::internal(format!("恢复线程异常: {e}")))?;
-    let _ = std::fs::remove_file(&path);
-    Ok(Json(result?))
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
+
+    let outcome = result?;
+    Ok(Json(json!({
+        "restored": true,
+        "password_required": outcome.password_required,
+        "snapshot_path": outcome.snapshot_path,
+    })))
 }
+
 
 fn validate_target(state: &AppState, account_id: i64, folder_id: i64) -> ApiResult<()> {
     let conn = state.db.lock().unwrap();

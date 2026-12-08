@@ -629,202 +629,6 @@ async fn mark_folder_all_read_includes_subfolders() {
 }
 
 #[tokio::test]
-async fn export_full_then_merge_restore_is_idempotent() {
-    let app = new_app();
-    let account_id = create_account(&app, "backup@example.com").await;
-    let folder_id = inbox_id(&app, account_id).await;
-
-    let files_dir = tempfile::tempdir().unwrap();
-    let p1 = write_eml(files_dir.path(), "x.eml", &simple_eml("X", "x", Some("x@example.com")));
-    let p2 = write_eml(files_dir.path(), "y.eml", &simple_eml("Y", "y", Some("y@example.com")));
-    let paths: Vec<String> = vec![p1.display().to_string(), p2.display().to_string()];
-    let (_, task) = send(
-        &app,
-        "POST",
-        "/api/import/files",
-        Some(json!({ "account_id": account_id, "folder_id": folder_id, "paths": paths })),
-    )
-    .await;
-    wait_task(&app, task["id"].as_str().unwrap()).await;
-
-    let backup = data_dir(&app).join("backup.db");
-    let (status, value) = send(
-        &app,
-        "POST",
-        "/api/export/full",
-        Some(json!({ "output_path": backup.display().to_string() })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "全量导出失败: {value}");
-    assert!(backup.exists());
-
-    // 全新实例 merge 恢复
-    let app2 = new_app();
-    let (status, value) = send(
-        &app2,
-        "POST",
-        "/api/import/backup",
-        Some(json!({ "path": backup.display().to_string(), "mode": "merge" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "merge 恢复失败: {value}");
-    assert_eq!(value["report"]["messages_added"], 2);
-
-    // 再 merge 一次：不新增、全部跳过
-    let (status, value) = send(
-        &app2,
-        "POST",
-        "/api/import/backup",
-        Some(json!({ "path": backup.display().to_string(), "mode": "merge" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(value["report"]["messages_added"], 0);
-    assert_eq!(value["report"]["skipped_messages"], 2);
-
-    // 邮件仍然只有 2 封
-    let (_, accounts) = send(&app2, "GET", "/api/accounts", None).await;
-    let account2 = accounts[0]["id"].as_i64().unwrap();
-    let (_, folders) = send(&app2, "GET", &format!("/api/accounts/{account2}/folders"), None).await;
-    let folder2 = folders[0]["id"].as_i64().unwrap();
-    let (_, page) = send(&app2, "GET", &format!("/api/messages?folder_id={folder2}"), None).await;
-    assert_eq!(page["total"], 2);
-}
-
-#[tokio::test]
-async fn replace_restore_swaps_database() {
-    let app = new_app();
-    let account_id = create_account(&app, "replace@example.com").await;
-    let folder_id = inbox_id(&app, account_id).await;
-    let files_dir = tempfile::tempdir().unwrap();
-    let p = write_eml(files_dir.path(), "z.eml", &simple_eml("Z", "z", Some("z@example.com")));
-    let (_, task) = send(
-        &app,
-        "POST",
-        "/api/import/files",
-        Some(json!({
-            "account_id": account_id, "folder_id": folder_id,
-            "paths": [p.display().to_string()]
-        })),
-    )
-    .await;
-    wait_task(&app, task["id"].as_str().unwrap()).await;
-
-    let backup = data_dir(&app).join("replace-backup.db");
-    send(
-        &app,
-        "POST",
-        "/api/export/full",
-        Some(json!({ "output_path": backup.display().to_string() })),
-    )
-    .await;
-
-    // 目标实例先有别的数据，再 replace
-    let app2 = new_app();
-    create_account(&app2, "to-be-replaced@example.com").await;
-    let (status, value) = send(
-        &app2,
-        "POST",
-        "/api/import/backup",
-        Some(json!({ "path": backup.display().to_string(), "mode": "replace" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "replace 恢复失败: {value}");
-
-    let (_, accounts) = send(&app2, "GET", "/api/accounts", None).await;
-    let emails: Vec<&str> = accounts
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["email_address"].as_str().unwrap())
-        .collect();
-    assert_eq!(emails, vec!["replace@example.com"]);
-
-    // 备份文件校验：拒绝非数据库文件
-    let bogus = data_dir(&app2).join("bogus.db");
-    std::fs::write(&bogus, b"not a database").unwrap();
-    let (status, _) = send(
-        &app2,
-        "POST",
-        "/api/import/backup",
-        Some(json!({ "path": bogus.display().to_string(), "mode": "merge" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "非数据库文件应被拒绝");
-}
-
-#[tokio::test]
-async fn selective_export_only_includes_selected_folder() {
-    let app = new_app();
-    let account_id = create_account(&app, "sel@example.com").await;
-    let inbox = inbox_id(&app, account_id).await;
-    let archive = create_folder(&app, account_id, "归档").await;
-
-    let files_dir = tempfile::tempdir().unwrap();
-    let p1 = write_eml(files_dir.path(), "i.eml", &simple_eml("INBOX", "i", Some("sel-inbox@example.com")));
-    let p2 = write_eml(files_dir.path(), "a.eml", &simple_eml("ARCHIVE", "a", Some("sel-archive@example.com")));
-    for (folder_id, path) in [(inbox, &p1), (archive, &p2)] {
-        let (_, task) = send(
-            &app,
-            "POST",
-            "/api/import/files",
-            Some(json!({
-                "account_id": account_id, "folder_id": folder_id,
-                "paths": [path.display().to_string()]
-            })),
-        )
-        .await;
-        wait_task(&app, task["id"].as_str().unwrap()).await;
-    }
-
-    let out = data_dir(&app).join("selective.db");
-    let (status, value) = send(
-        &app,
-        "POST",
-        "/api/export/selective",
-        Some(json!({
-            "output_path": out.display().to_string(),
-            "selection": { "account_ids": [], "folder_ids": [archive] }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "选择性导出失败: {value}");
-
-    // 用新实例 merge 该导出，只应看到归档里的那封
-    let app2 = new_app();
-    send(
-        &app2,
-        "POST",
-        "/api/import/backup",
-        Some(json!({ "path": out.display().to_string(), "mode": "merge" })),
-    )
-    .await;
-
-    let (_, accounts) = send(&app2, "GET", "/api/accounts", None).await;
-    let account2 = accounts[0]["id"].as_i64().unwrap();
-    let (_, folders) = send(&app2, "GET", &format!("/api/accounts/{account2}/folders"), None).await;
-    let names: Vec<&str> = folders
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"归档"), "应包含归档文件夹: {names:?}");
-    assert!(names.contains(&"收件箱"), "应补齐系统文件夹: {names:?}");
-    let folder2 = folders
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["name"] == "归档")
-        .unwrap()["id"]
-        .as_i64()
-        .unwrap();
-    let (_, page) = send(&app2, "GET", &format!("/api/messages?folder_id={folder2}"), None).await;
-    assert_eq!(page["total"], 1);
-    assert_eq!(page["items"][0]["subject"], "ARCHIVE");
-}
-
-#[tokio::test]
 async fn upload_files_via_multipart_ignores_non_eml_and_dedupes() {
     let app = new_app();
     let account_id = create_account(&app, "upload@example.com").await;
@@ -927,153 +731,6 @@ async fn attachment_preview_uses_inline_only_for_safe_types() {
 }
 
 #[tokio::test]
-async fn export_snapshot_bytes_can_be_inspected_and_restored() {
-    let app = new_app();
-    let account_id = create_account(&app, "snapshot@example.com").await;
-    let inbox = inbox_id(&app, account_id).await;
-
-    let files_dir = tempfile::tempdir().unwrap();
-    let a = write_eml(files_dir.path(), "a.eml", &simple_eml("快照A", "a", Some("snap-a@example.com")));
-    let b = write_eml(files_dir.path(), "b.eml", &simple_eml("快照B", "b", Some("snap-b@example.com")));
-    let (_, task) = send(
-        &app,
-        "POST",
-        "/api/import/files",
-        Some(json!({
-            "account_id": account_id, "folder_id": inbox,
-            "paths": [a.display().to_string(), b.display().to_string()]
-        })),
-    )
-    .await;
-    wait_task(&app, task["id"].as_str().unwrap()).await;
-
-    // 导出快照字节
-    let (status, bytes) = post_json_bytes(&app, "/api/export/snapshot", json!({})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(bytes.starts_with(b"SQLite format 3"), "应返回 SQLite 文件");
-
-    // 上传并预览内容
-    // 预览接口与恢复必须落在同一个实例（备份文件暂存在该实例的数据目录）
-    let app2 = new_app();
-    let (status, summary) = send_multipart(
-        &app2,
-        "/api/import/backup/inspect",
-        vec![("file".to_string(), Some("backup.db".to_string()), bytes.clone())],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "备份预览失败: {summary}");
-    assert_eq!(summary["account_count"], 1);
-    assert_eq!(summary["message_count"], 2);
-    assert!(summary["folder_count"].as_i64().unwrap() >= 4);
-    let folders = summary["folders"].as_array().expect("预览应返回文件夹树");
-    assert!(folders.len() >= 4);
-    let inbox_entry = folders.iter().find(|f| f["type"] == "inbox").unwrap();
-    assert_eq!(inbox_entry["message_count"], 2);
-    let token = summary["token"].as_str().unwrap().to_string();
-
-    // 用 token 恢复到同一实例
-    let (status, value) = send(
-        &app2,
-        "POST",
-        "/api/import/backup/apply",
-        Some(json!({ "token": token, "mode": "merge" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "token 恢复失败: {value}");
-    assert_eq!(value["report"]["messages_added"], 2);
-
-    let (_, accounts) = send(&app2, "GET", "/api/accounts", None).await;
-    let account2 = accounts[0]["id"].as_i64().unwrap();
-    let (_, folders) = send(&app2, "GET", &format!("/api/accounts/{account2}/folders"), None).await;
-    let inbox2 = folders
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["type"] == "inbox")
-        .unwrap()["id"]
-        .as_i64()
-        .unwrap();
-    let (_, page) = send(&app2, "GET", &format!("/api/messages?folder_id={inbox2}"), None).await;
-    assert_eq!(page["total"], 2);
-
-    // 非法备份文件应被拒绝
-    let (status, _) = send_multipart(
-        &app2,
-        "/api/import/backup/inspect",
-        vec![("file".to_string(), Some("bogus.db".to_string()), b"not a database".to_vec())],
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // 非法 token 应被拒绝
-    let (status, _) = send(
-        &app2,
-        "POST",
-        "/api/import/backup/apply",
-        Some(json!({ "token": "../etc/passwd", "mode": "merge" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-}
-
-/// 回归：老库的 folders 表是用 ALTER TABLE 追加 parent_id 的（列顺序与新建库不同），
-/// 选择性导出必须按列名拷贝，不能 SELECT *。
-#[tokio::test]
-async fn selective_export_handles_legacy_folder_column_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let legacy_schema = wormail::db::SCHEMA.replace(
-        "    parent_id       INTEGER REFERENCES folders(id) ON DELETE CASCADE,\n",
-        "",
-    );
-    assert!(!legacy_schema.contains("parent_id       INTEGER"), "旧 schema 应不含 parent_id");
-    {
-        let conn = rusqlite::Connection::open(dir.path().join("wormail.db")).unwrap();
-        conn.execute_batch(&legacy_schema).unwrap();
-        conn.execute_batch(
-            "INSERT INTO accounts (id, email_address, protocol, incoming_ssl, outgoing_ssl, is_active, created_at, updated_at)
-             VALUES (1, 'legacy@example.com', 'local', 1, 1, 1, 0, 0);
-             INSERT INTO folders (id, account_id, name, remote_path, type, unread_count, total_count, sort_order)
-             VALUES (1, 1, '收件箱', NULL, 'inbox', 0, 1, 1),
-                    (2, 1, '归档', NULL, 'custom', 0, 0, 2);
-             INSERT INTO messages (account_id, folder_id, message_id, subject, raw_content, size_bytes, source)
-             VALUES (1, 1, 'msgid:legacy@example.com', 'legacy mail', x'46726f6d3a206100', 8, 'local_import');",
-        )
-        .unwrap();
-    }
-
-    // 打开时迁移会 ALTER TABLE 追加 parent_id，模拟老库的真实列顺序
-    let state = wormail::AppState::new(dir.path()).unwrap();
-    let app = TestApp {
-        app: wormail::build_app(Arc::clone(&state)),
-        state,
-        dir,
-    };
-
-    let out = app.dir.path().join("legacy-selective.db");
-    let (status, value) = send(
-        &app,
-        "POST",
-        "/api/export/selective",
-        Some(json!({
-            "output_path": out.display().to_string(),
-            "selection": { "account_ids": [], "folder_ids": [2] }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "老库选择性导出失败: {value}");
-
-    let conn = rusqlite::Connection::open(&out).unwrap();
-    let name: String = conn
-        .query_row("SELECT name FROM folders WHERE id = 2", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(name, "归档");
-    let messages: i64 = conn
-        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(messages, 0, "未勾选的文件夹不应带出邮件");
-}
-
-#[tokio::test]
 async fn save_draft_writes_to_drafts_folder() {
     let app = new_app();
     let account_id = create_account(&app, "draft@example.com").await;
@@ -1112,136 +769,6 @@ async fn save_draft_writes_to_drafts_folder() {
     assert_eq!(detail["to_addrs"].as_array().unwrap().len(), 2);
     assert_eq!(detail["cc_addrs"][0], "cc@example.com");
     assert!(detail["body_text"].as_str().unwrap().contains("草稿正文"));
-}
-
-#[tokio::test]
-async fn selective_export_rejects_empty_selection() {
-    let app = new_app();
-    let out = data_dir(&app).join("empty-selection.db");
-    let (status, value) = send(
-        &app,
-        "POST",
-        "/api/export/selective",
-        Some(json!({
-            "output_path": out.display().to_string(),
-            "selection": { "account_ids": [], "folder_ids": [] }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "空选择应拒绝: {value}");
-    assert!(!out.exists());
-}
-
-#[tokio::test]
-async fn selective_export_includes_subfolders() {
-    let app = new_app();
-    let account_id = create_account(&app, "subexport@example.com").await;
-    let parent = create_folder(&app, account_id, "父文件夹").await;
-    let (status, child) = send(
-        &app,
-        "POST",
-        "/api/folders",
-        Some(json!({
-            "account_id": account_id, "name": "子文件夹", "type": "custom", "parent_id": parent
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let child_id = child["id"].as_i64().unwrap();
-
-    let files_dir = tempfile::tempdir().unwrap();
-    let mail = write_eml(files_dir.path(), "s.eml", &simple_eml("子文件夹邮件", "内容", Some("sub-1@example.com")));
-    let (_, task) = send(
-        &app,
-        "POST",
-        "/api/import/files",
-        Some(json!({
-            "account_id": account_id, "folder_id": child_id,
-            "paths": [mail.display().to_string()]
-        })),
-    )
-    .await;
-    wait_task(&app, task["id"].as_str().unwrap()).await;
-
-    // 只勾父文件夹
-    let out = data_dir(&app).join("sub-export.db");
-    let (status, value) = send(
-        &app,
-        "POST",
-        "/api/export/selective",
-        Some(json!({
-            "output_path": out.display().to_string(),
-            "selection": { "account_ids": [], "folder_ids": [parent] }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{value}");
-
-    let conn = rusqlite::Connection::open(&out).unwrap();
-    let folder_count: i64 = conn.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0)).unwrap();
-    assert_eq!(folder_count, 2, "父文件夹与子文件夹都应导出");
-    let message_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(message_count, 1, "子文件夹里的邮件应一并导出");
-}
-
-#[tokio::test]
-async fn merge_restore_preserves_folder_hierarchy() {
-    let app = new_app();
-    let account_id = create_account(&app, "hier@example.com").await;
-    let parent = create_folder(&app, account_id, "父目录").await;
-    let (_, child) = send(
-        &app,
-        "POST",
-        "/api/folders",
-        Some(json!({
-            "account_id": account_id, "name": "子目录", "type": "custom", "parent_id": parent
-        })),
-    )
-    .await;
-    let child_id = child["id"].as_i64().unwrap();
-
-    let files_dir = tempfile::tempdir().unwrap();
-    let mail = write_eml(files_dir.path(), "h.eml", &simple_eml("层级邮件", "x", Some("hier-1@example.com")));
-    let (_, task) = send(
-        &app,
-        "POST",
-        "/api/import/files",
-        Some(json!({
-            "account_id": account_id, "folder_id": child_id,
-            "paths": [mail.display().to_string()]
-        })),
-    )
-    .await;
-    wait_task(&app, task["id"].as_str().unwrap()).await;
-
-    let backup = data_dir(&app).join("hier.db");
-    send(
-        &app,
-        "POST",
-        "/api/export/full",
-        Some(json!({ "output_path": backup.display().to_string() })),
-    )
-    .await;
-
-    let app2 = new_app();
-    let (status, value) = send(
-        &app2,
-        "POST",
-        "/api/import/backup",
-        Some(json!({ "path": backup.display().to_string(), "mode": "merge" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "merge 失败: {value}");
-
-    let (_, accounts) = send(&app2, "GET", "/api/accounts", None).await;
-    let acc2 = accounts[0]["id"].as_i64().unwrap();
-    let (_, folders) = send(&app2, "GET", &format!("/api/accounts/{acc2}/folders"), None).await;
-    let list = folders.as_array().unwrap();
-    let parent2 = list.iter().find(|f| f["name"] == "父目录").expect("应有父目录");
-    let child2 = list.iter().find(|f| f["name"] == "子目录").expect("应有子目录");
-    assert_eq!(child2["parent_id"], parent2["id"], "合并后子目录应挂在父目录下");
 }
 
 #[tokio::test]
@@ -1986,4 +1513,324 @@ async fn contact_groups_crud_assign_and_delete_keeps_contacts() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ---------------------------------------------------------------- 全量备份 / 安全副本 / zip 导出
+
+async fn post_raw(app: &TestApp, uri: &str) -> (StatusCode, Vec<u8>, u64, String) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let response = app.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let content_length = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let disposition = response
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .map(|v| v.to_str().unwrap_or("").to_string())
+        .unwrap_or_default();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, bytes, content_length, disposition)
+}
+
+async fn get_raw_with_headers(app: &TestApp, uri: &str) -> (StatusCode, Vec<u8>, String, String) {
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let response = app.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap_or("").to_string())
+        .unwrap_or_default();
+    let disposition = response
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .map(|v| v.to_str().unwrap_or("").to_string())
+        .unwrap_or_default();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, bytes, content_type, disposition)
+}
+
+async fn snapshot_bytes(app: &TestApp) -> Vec<u8> {
+    let (status, bytes, content_length, disposition) = post_raw(app, "/api/export/snapshot").await;
+    assert_eq!(status, StatusCode::OK, "导出快照失败");
+    assert_eq!(content_length, bytes.len() as u64, "Content-Length 应与文件大小一致");
+    assert!(disposition.contains("wormail-backup.db"), "缺少下载文件名: {disposition}");
+    assert!(bytes.starts_with(b"SQLite format 3\0"), "快照不是 SQLite 文件");
+    bytes
+}
+
+async fn inspect_backup(app: &TestApp, bytes: &[u8]) -> Value {
+    let (status, value) = send_multipart(
+        app,
+        "/api/import/backup/inspect",
+        vec![("file".to_string(), Some("backup.db".to_string()), bytes.to_vec())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "备份预览失败: {value}");
+    value
+}
+
+async fn apply_backup(app: &TestApp, token: &str) -> Value {
+    let (status, value) = send(
+        app,
+        "POST",
+        "/api/import/backup/apply",
+        Some(json!({ "token": token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "恢复失败: {value}");
+    value
+}
+
+async fn account_emails(app: &TestApp) -> Vec<String> {
+    let (_, accounts) = send(app, "GET", "/api/accounts", None).await;
+    accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["email_address"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn full_snapshot_includes_contacts_and_restores_on_another_machine() {
+    let app = new_app();
+    let account_id = create_account(&app, "snap@example.com").await;
+    let folder_id = inbox_id(&app, account_id).await;
+
+    let files_dir = tempfile::tempdir().unwrap();
+    let p = write_eml(files_dir.path(), "a.eml", &simple_eml("快照", "正文", Some("snap-1@example.com")));
+    let (_, task) = send(
+        &app,
+        "POST",
+        "/api/import/files",
+        Some(json!({ "account_id": account_id, "folder_id": folder_id, "paths": [p.display().to_string()] })),
+    )
+    .await;
+    wait_task(&app, task["id"].as_str().unwrap()).await;
+
+    // 手工建一个分组，验证分组也在快照里
+    send(&app, "POST", "/api/contact-groups", Some(json!({ "name": "同事" }))).await;
+
+    let bytes = snapshot_bytes(&app).await;
+
+    // 另一台机器（不同 crypto.key）先预览备份内容
+    let app2 = new_app();
+    let summary = inspect_backup(&app2, &bytes).await;
+    assert_eq!(summary["account_count"], 1);
+    assert_eq!(summary["journal_mode"], "delete", "应用导出的快照不应是 WAL 模式");
+    assert_eq!(summary["has_contacts"], true);
+    assert_eq!(summary["has_contact_groups"], true);
+    assert_eq!(summary["folder_count"], 4, "四个系统文件夹应都在: {summary}");
+    assert_eq!(summary["message_count"], 1);
+    assert_eq!(summary["contact_group_count"], 1);
+    // 发件人 + 两个收件人，自己地址不收集
+    assert_eq!(summary["contact_count"], 3, "通讯录应随全量快照导出: {summary}");
+
+    apply_backup(&app2, summary["token"].as_str().unwrap()).await;
+    assert_eq!(account_emails(&app2).await, vec!["snap@example.com"]);
+    let (_, contacts) = send(&app2, "GET", "/api/contacts", None).await;
+    assert_eq!(contacts.as_array().unwrap().len(), 3);
+    let (_, groups) = send(&app2, "GET", "/api/contact-groups", None).await;
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn restore_clears_undecryptable_passwords_and_undo_works_both_ways() {
+    // 机器 A：账户带密码
+    let app1 = new_app();
+    create_account(&app1, "pw@example.com").await;
+    let bytes = snapshot_bytes(&app1).await;
+
+    // 机器 B：已有别的数据，恢复到 A 的备份
+    let app2 = new_app();
+    create_account(&app2, "local-only@example.com").await;
+
+    let summary = inspect_backup(&app2, &bytes).await;
+    let value = apply_backup(&app2, summary["token"].as_str().unwrap()).await;
+
+    // 密码密文解不开 → 清空并明确告诉用户要重填
+    let required = value["password_required"].as_array().unwrap();
+    assert_eq!(required.len(), 1, "应提示 1 个账户需要重填密码: {value}");
+    assert_eq!(required[0], "pw@example.com");
+    let (_, accounts) = send(&app2, "GET", "/api/accounts", None).await;
+    assert_eq!(accounts[0]["has_password"], false, "解不开的密码应被清空");
+
+    // 恢复前已生成安全副本
+    let (status, point) = send(&app2, "GET", "/api/backups/restore-point", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(point["exists"], true);
+    assert!(point["size_bytes"].as_u64().unwrap() > 0);
+
+    // 一键撤销：回到恢复前的状态
+    let (status, value) = send(&app2, "POST", "/api/backups/undo", None).await;
+    assert_eq!(status, StatusCode::OK, "撤销失败: {value}");
+    assert_eq!(account_emails(&app2).await, vec!["local-only@example.com"]);
+
+    // 撤销后槽位保存的是「撤销前」的状态，可以再切回去
+    let (_, point) = send(&app2, "GET", "/api/backups/restore-point", None).await;
+    assert_eq!(point["exists"], true);
+    let (status, _) = send(&app2, "POST", "/api/backups/undo", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(account_emails(&app2).await, vec!["pw@example.com"]);
+}
+
+#[tokio::test]
+async fn folder_export_zip_contains_only_direct_messages() {
+    let app = new_app();
+    let account_id = create_account(&app, "zip@example.com").await;
+    let inbox = inbox_id(&app, account_id).await;
+
+    let files_dir = tempfile::tempdir().unwrap();
+    let p1 = write_eml(files_dir.path(), "1.eml", &simple_eml("第一封", "a", Some("zip-1@example.com")));
+    let p2 = write_eml(files_dir.path(), "2.eml", &simple_eml("第二封", "b", Some("zip-2@example.com")));
+    let (_, task) = send(
+        &app,
+        "POST",
+        "/api/import/files",
+        Some(json!({
+            "account_id": account_id, "folder_id": inbox,
+            "paths": [p1.display().to_string(), p2.display().to_string()]
+        })),
+    )
+    .await;
+    wait_task(&app, task["id"].as_str().unwrap()).await;
+
+    // 子文件夹里的邮件不应该被导出
+    let (_, child) = send(
+        &app,
+        "POST",
+        "/api/folders",
+        Some(json!({ "account_id": account_id, "name": "子文件夹", "type": "custom", "parent_id": inbox })),
+    )
+    .await;
+    let child_id = child["id"].as_i64().unwrap();
+    let p3 = write_eml(files_dir.path(), "3.eml", &simple_eml("子文件夹邮件", "c", Some("zip-3@example.com")));
+    let (_, task) = send(
+        &app,
+        "POST",
+        "/api/import/files",
+        Some(json!({ "account_id": account_id, "folder_id": child_id, "paths": [p3.display().to_string()] })),
+    )
+    .await;
+    wait_task(&app, task["id"].as_str().unwrap()).await;
+
+    let (status, bytes, content_type, disposition) =
+        get_raw_with_headers(&app, &format!("/api/folders/{inbox}/export.zip")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type, "application/zip");
+    assert!(disposition.contains(".zip"), "缺少下载文件名: {disposition}");
+    assert!(disposition.contains("zip@example.com"), "文件名应含账户: {disposition}");
+    assert!(bytes.starts_with(b"PK"), "不是 zip 文件");
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("解析 zip 失败");
+    assert_eq!(archive.len(), 2, "只应包含当前文件夹本级的 2 封邮件");
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).unwrap();
+        names.push(file.name().to_string());
+        let mut content = String::new();
+        use std::io::Read as _;
+        file.read_to_string(&mut content).unwrap();
+        assert!(content.contains("Subject:"), "zip 内应是 .eml 原文");
+    }
+    assert!(names.iter().all(|name| name.ends_with(".eml")), "{names:?}");
+}
+
+#[tokio::test]
+async fn empty_backup_is_refused_without_explicit_confirmation() {
+    let app = new_app();
+    create_account(&app, "keep-me@example.com").await;
+
+    // 一个没有任何账户的“空备份”
+    let empty_app = new_app();
+    let bytes = snapshot_bytes(&empty_app).await;
+    let summary = inspect_backup(&app, &bytes).await;
+    assert_eq!(summary["account_count"], 0);
+    let token = summary["token"].as_str().unwrap().to_string();
+
+    // 默认拒绝：不允许空库覆盖
+    let (status, value) = send(
+        &app,
+        "POST",
+        "/api/import/backup/apply",
+        Some(json!({ "token": token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "空备份应被拒绝: {value}");
+    assert_eq!(account_emails(&app).await, vec!["keep-me@example.com"]);
+
+    // 显式允许后才会恢复成空库
+    let (status, value) = send(
+        &app,
+        "POST",
+        "/api/import/backup/apply",
+        Some(json!({ "token": token, "allow_empty": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(account_emails(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn account_health_is_recorded_after_connection_test() {
+    let app = new_app();
+
+    // 本地账户：测试直接成功，应记录 last_ok_at
+    let ok_id = create_account(&app, "health@example.com").await;
+    let (status, value) = send(&app, "POST", &format!("/api/accounts/{ok_id}/test"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["ok"], true);
+    let (_, accounts) = send(&app, "GET", "/api/accounts", None).await;
+    let account = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == ok_id)
+        .unwrap();
+    assert!(account["last_ok_at"].as_i64().unwrap() > 0, "{account}");
+    assert!(account["last_error"].is_null());
+
+    // 连不上的 IMAP 账户：应记录 network 类错误，并给出建议
+    let (_, created) = send(
+        &app,
+        "POST",
+        "/api/accounts",
+        Some(json!({
+            "email_address": "bad@example.com",
+            "protocol": "imap",
+            "incoming_host": "127.0.0.1",
+            "incoming_port": 1,
+            "incoming_ssl": false,
+            "username": "bad",
+            "password": "x"
+        })),
+    )
+    .await;
+    let bad_id = created["id"].as_i64().unwrap();
+    let (status, value) = send(&app, "POST", &format!("/api/accounts/{bad_id}/test"), None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["incoming"]["kind"], "network", "{value}");
+    assert!(!value["advice"].as_str().unwrap().is_empty());
+
+    let (_, accounts) = send(&app, "GET", "/api/accounts", None).await;
+    let account = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == bad_id)
+        .unwrap();
+    assert_eq!(account["last_error_kind"], "network", "{account}");
+    assert!(!account["last_error"].as_str().unwrap().is_empty());
+    assert!(account["last_error_at"].as_i64().unwrap() > 0);
 }
