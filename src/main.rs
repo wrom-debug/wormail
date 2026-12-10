@@ -396,7 +396,7 @@ fn show_fatal_dialog(message: &str) {
         use std::os::windows::ffi::OsStrExt;
 
         #[link(name = "user32")]
-        extern "system" {
+        unsafe extern "system" {
             fn MessageBoxW(
                 hwnd: *mut std::ffi::c_void,
                 text: *const u16,

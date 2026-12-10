@@ -108,7 +108,8 @@ fn try_lock(file: &File) -> std::io::Result<bool> {
     const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
     const ERROR_LOCK_VIOLATION: i32 = 33;
 
-    extern "system" {
+    // edition 2024 要求 extern 块本身标 unsafe
+    unsafe extern "system" {
         fn LockFileEx(
             file: *mut std::ffi::c_void,
             flags: u32,
