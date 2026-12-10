@@ -23,6 +23,8 @@ const state = {
   contactEdit: null,
   groupEdit: null,
   auth: { enabled: false, authenticated: false, bind: '', loopback: true, cookie_secure: false, share_url: '' },
+  // 读信时是否展开「收件人 / 抄送 / 时间 / 大小」等详情（默认收起，给正文留空间）
+  showMailDetails: localStorage.getItem('mail-details') === '1',
   mobileView: 'accounts',
   currentDetail: null,
   // 是否允许加载邮件里的外部图片（默认关闭，防追踪像素）
@@ -871,14 +873,48 @@ function renderReader(detail) {
       : null,
   ]);
 
+  const fromLine =
+    `${detail.from_name ? detail.from_name + ' ' : ''}<${detail.from_addr || ''}>`;
+  const detailsOpen = Boolean(state.showMailDetails);
+  const attachmentCount = (detail.attachments || []).length;
+  const setDetails = (open) => {
+    state.showMailDetails = open;
+    localStorage.setItem('mail-details', open ? '1' : '0');
+    renderReader(state.currentDetail);
+  };
+  const head = el('div', { class: 'reader-head' }, [
+    el('h1', {}, detail.subject || '(无主题)'),
+    el('div', { class: 'reader-headline' }, [
+      el('span', { class: 'reader-from', title: fromLine }, fromLine),
+      !detailsOpen && attachmentCount
+        ? el('button', {
+            class: 'ghost reader-attach-badge',
+            type: 'button',
+            title: '展开详情查看附件',
+            onclick: () => setDetails(true),
+          }, [
+            el('span', { class: 'attach-badge-icon' }, '📎'),
+            el('span', { class: 'attach-badge-text' }, `${attachmentCount} 个附件`),
+          ])
+        : null,
+      el('button', {
+        class: 'ghost reader-details-toggle',
+        type: 'button',
+        title: detailsOpen ? '收起详情（含附件列表）' : '显示收件人 / 抄送 / 时间 / 大小 / 附件',
+        onclick: () => setDetails(!detailsOpen),
+      }, detailsOpen ? '收起详情' : '详情'),
+    ]),
+    detailsOpen ? meta : null,
+  ]);
+
   const children = [
     backBar,
-    el('div', { class: 'reader-head' }, el('h1', {}, detail.subject || '(无主题)')),
-    meta,
+    head,
     toolbar,
   ];
 
-  if (detail.attachments && detail.attachments.length) {
+  // 附件列表放在「详情」里：附件多的时候默认收起，避免把正文挤下去
+  if (detailsOpen && detail.attachments && detail.attachments.length) {
     const box = el('div', { class: 'attachments' }, el('h3', {}, `附件（${detail.attachments.length}）`));
     for (const att of detail.attachments) {
       const name = att.filename || `附件 ${att.part_index + 1}`;
@@ -925,7 +961,7 @@ function renderReader(detail) {
       : `data: ${origin}`;
     const doc = `<!doctype html><html><head><meta charset="utf-8">
       <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrc}">
-      <style>body{font:14px/1.65 -apple-system,"Segoe UI","PingFang SC",sans-serif;margin:0;padding:12px;color:#1d2330}img{max-width:100%}</style>
+      <style>body{font:15px/1.7 -apple-system,"Segoe UI","PingFang SC",sans-serif;margin:0;padding:14px;color:#1d2330}img{max-width:100%}</style>
       </head><body>${html}</body></html>`;
     // allow-same-origin：正文里的 cid 图片是走 /api 鉴权接口的，Opaque 源不会带 Cookie，
     // 图片会 401/跳登录。脚本仍然被禁用（没有 allow-scripts），安全性不变。
@@ -2240,40 +2276,139 @@ function acceptPickedFiles(fileList) {
 $('file-input').addEventListener('change', (event) => acceptPickedFiles(event.target.files));
 $('dir-input').addEventListener('change', (event) => acceptPickedFiles(event.target.files));
 
+const UPLOAD_BATCH_FILES = 25;
+const UPLOAD_BATCH_BYTES = 16 * 1024 * 1024;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function uploadImportBatch(accountId, folderId, files) {
+  const form = new FormData();
+  form.append('account_id', String(accountId));
+  form.append('folder_id', String(folderId));
+  for (const file of files) form.append('files', file, file.name);
+
+  let response;
+  try {
+    response = await fetch('/api/import/upload', { method: 'POST', body: form });
+  } catch (_) {
+    throw new Error('上传连接中断');
+  }
+  if (!response.ok) {
+    let message = `上传失败（${response.status}）`;
+    try {
+      const data = await response.json();
+      if (data && data.error) message = data.error;
+    } catch (_) { /* 响应体可能不是 JSON */ }
+    throw new Error(message);
+  }
+  return response.json();
+}
+
+async function waitImportTask(id, onProgress) {
+  for (;;) {
+    const task = await api(`/api/tasks/${id}`);
+    if (onProgress) onProgress(task);
+    if (task.status === 'done' || task.status === 'failed') return task;
+    await sleep(300);
+  }
+}
+
+// 导入一小批；失败时对半拆开重试，最终单个文件仍失败才计入失败。
+// progress = { done, success, skipped, failed, errors }
+async function importChunk(accountId, folderId, files, baseIndex, total, progress, paints) {
+  if (!files.length) return;
+  try {
+    const task = await uploadImportBatch(accountId, folderId, files);
+    const done = await waitImportTask(task.id, (t) => paints.processing(baseIndex, t));
+    progress.success += done.success || 0;
+    progress.skipped += done.skipped || 0;
+    progress.failed += done.failed || 0;
+    if (Array.isArray(done.errors)) progress.errors.push(...done.errors);
+    progress.done += files.length;
+    paints.afterBatch(baseIndex + files.length, total, progress);
+  } catch (err) {
+    if (files.length === 1) {
+      progress.done += 1;
+      progress.failed += 1;
+      progress.errors.push(`第 ${baseIndex + 1} 个文件失败：${err.message}`);
+      paints.afterBatch(baseIndex + 1, total, progress);
+      return;
+    }
+    // 连接中断 / 请求过大：拆成两半重试（相当于自动降级批次大小）
+    await sleep(500);
+    const mid = Math.ceil(files.length / 2);
+    await importChunk(accountId, folderId, files.slice(0, mid), baseIndex, total, progress, paints);
+    await importChunk(
+      accountId, folderId, files.slice(mid), baseIndex + mid, total, progress, paints,
+    );
+  }
+}
+
+// 大量 .eml 按「文件数 + 总字节」分批：单次请求过大时连接会被服务端提前断开，
+// 浏览器只能看到 "Failed to fetch"，所以既要分批，也要在失败时自动拆小重试。
 $('imp-submit').addEventListener('click', async () => {
   const accountId = Number($('imp-account').value);
   const folderId = Number($('imp-folder').value);
   if (!accountId || !folderId) { toast('请选择账户和文件夹', true); return; }
-  if (!state.pendingFiles.length) { toast('请先选择 .eml 文件或文件夹', true); return; }
+  const files = state.pendingFiles || [];
+  if (!files.length) { toast('请先选择 .eml 文件或文件夹', true); return; }
 
-  const form = new FormData();
-  form.append('account_id', String(accountId));
-  form.append('folder_id', String(folderId));
-  for (const file of state.pendingFiles) {
-    form.append('files', file, file.name);
-  }
-
+  const total = files.length;
+  const progress = { done: 0, success: 0, skipped: 0, failed: 0, errors: [] };
+  const progressText = $('imp-progress-text');
+  const progressFill = $('imp-progress-fill');
   $('imp-progress').hidden = false;
-  $('imp-progress-fill').style.width = '0%';
-  $('imp-progress-text').textContent = `正在上传 ${state.pendingFiles.length} 个文件…`;
+  progressFill.style.width = '0%';
 
+  const paints = {
+    processing(index, task) {
+      const processed = index + (task.processed || 0);
+      progressFill.style.width = `${Math.min(100, Math.round((processed / total) * 100))}%`;
+      progressText.textContent =
+        `正在导入第 ${Math.min(processed + 1, total)} 个（共 ${total} 个）…`;
+    },
+    afterBatch(done, _total, p) {
+      progressFill.style.width = `${Math.min(100, Math.round((done / total) * 100))}%`;
+      progressText.textContent =
+        `已处理 ${done}/${total} 个` +
+        ` · 成功 ${p.success} · 跳过 ${p.skipped} · 失败 ${p.failed}`;
+    },
+  };
+
+  let index = 0;
   try {
-    const response = await fetch('/api/import/upload', { method: 'POST', body: form });
-    if (!response.ok) {
-      let message = response.statusText;
-      try {
-        const data = await response.json();
-        if (data && data.error) message = data.error;
-      } catch (_) { /* 非 JSON 错误体 */ }
-      throw new Error(message);
+    while (index < total) {
+      const batch = [];
+      let bytes = 0;
+      while (index < total && batch.length < UPLOAD_BATCH_FILES) {
+        const file = files[index];
+        if (batch.length > 0 && bytes + file.size > UPLOAD_BATCH_BYTES) break;
+        batch.push(file);
+        bytes += file.size;
+        index += 1;
+      }
+      progressText.textContent =
+        `正在上传第 ${index - batch.length + 1}～${index} 个（共 ${total} 个）…` +
+        ` · ${(bytes / 1048576).toFixed(1)} MB`;
+      await importChunk(accountId, folderId, batch, index - batch.length, total, progress, paints);
     }
-    const task = await response.json();
-    state.importTaskId = task.id;
-    renderImportProgress(task);
-    startTaskPolling();
+
+    const summary =
+      `导入完成：共 ${total} 个 · 成功 ${progress.success} · 跳过 ${progress.skipped} · 失败 ${progress.failed}`;
+    progressText.textContent =
+      summary + (progress.errors.length ? `\n最近错误：${progress.errors[progress.errors.length - 1]}` : '');
+    toast(summary, progress.failed > 0, 8000);
+    state.pendingFiles = [];
+    $('pick-summary').textContent = '';
+    await loadAccounts();
+    await loadMessages();
   } catch (err) {
-    $('imp-progress').hidden = true;
-    toast(err.message, true);
+    progressText.textContent =
+      `出错停止：处理到第 ${progress.done} 个 / 共 ${total} 个 —— ${err.message}` +
+      `\n（已导入的邮件不会重复；重新选择剩下的文件再导入一次，重复的会自动跳过）`;
+    toast(err.message, true, 12000);
   }
 });
 
@@ -2858,48 +2993,50 @@ async function loadConfigSection() {
     note.textContent = '数据目录的优先级：环境变量 → 配置文件 → 旧版 ./data → 用户目录旧库 → 安装目录 data → 平台默认目录。';
   }
 
-  // 手机访问：列出所有局域网 IP，选一个再生成二维码
+  // 手机访问：下拉选择网卡地址，再生成二维码
   const hint = $('set-share-hint');
-  const list = $('set-ip-list');
+  const select = $('set-ip-select');
   const qrBtn = $('set-qr-open');
-  list.innerHTML = '';
+  if (!select) return;
+  select.innerHTML = '';
   qrBtn.hidden = true;
 
   if (cfg.loopback) {
     hint.textContent = '当前是「仅本机访问」，手机扫码也打不开。请右键系统托盘图标 →「局域网可访问」，设置好访问密码后再回来。';
+    select.hidden = true;
     return;
   }
   if (!cfg.lan_ips || cfg.lan_ips.length === 0) {
     hint.textContent = '没有检测到局域网 IP：请确认电脑已连上 Wi-Fi / 网线。';
+    select.hidden = true;
     return;
   }
+  select.hidden = false;
 
   hint.textContent = state.auth && state.auth.enabled
     ? '选择手机要访问的网卡（多网卡时选和手机同一个网段的那个），点「显示二维码」后用手机扫。'
     : '还没有设置访问密码：手机扫码会直接进入，建议先在「访问密码」里设置。多网卡时请选和手机同一网段的那个 IP。';
 
+  const remembered = localStorage.getItem('share-ip');
+  let selectedIndex = 0;
   cfg.lan_ips.forEach((item, index) => {
-    const label = document.createElement('label');
-    label.className = 'ip-item';
-    const radio = document.createElement('input');
-    radio.type = 'radio';
-    radio.name = 'share-ip';
-    radio.value = item.ip;
-    radio.checked = index === 0;
-    const text = document.createElement('span');
-    text.textContent = `${item.ip}${item.name ? `（${item.name}）` : ''}`;
-    label.appendChild(radio);
-    label.appendChild(text);
-    list.appendChild(label);
+    const option = document.createElement('option');
+    option.value = item.ip;
+    option.textContent = `${item.ip}${item.name ? `（${item.name}）` : ''}`;
+    if (item.ip === remembered) selectedIndex = index;
+    select.appendChild(option);
   });
+  select.selectedIndex = selectedIndex;
 
-  const currentIp = () => {
-    const checked = document.querySelector('input[name="share-ip"]:checked');
-    return checked ? checked.value : cfg.lan_ips[0].ip;
-  };
+  const currentIp = () => select.value || cfg.lan_ips[0].ip;
   qrBtn.hidden = false;
-  qrBtn.onclick = () => window.open(`/qr?ip=${encodeURIComponent(currentIp())}`, '_blank');
+  qrBtn.onclick = () => {
+    const ip = currentIp();
+    localStorage.setItem('share-ip', ip);
+    window.open(`/qr?ip=${encodeURIComponent(ip)}`, '_blank');
+  };
 }
+
 
 function openPasswordDialog() {
   const enabled = Boolean(state.auth && state.auth.enabled);

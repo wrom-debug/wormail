@@ -6,6 +6,7 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
 
 use crate::db::queries;
 use crate::models::{ImportFilesRequest, ImportFolderRequest, TaskStatus};
@@ -49,6 +50,16 @@ pub async fn import_files(
                 });
             },
         );
+        if let Ok(report) = &result {
+            tracing::info!(
+                "上传导入完成：成功 {} / 跳过 {} / 失败 {}",
+                report.success,
+                report.skipped,
+                report.failed
+            );
+        } else if let Err(err) = &result {
+            tracing::warn!("上传导入失败: {err:#}");
+        }
         tasks::update(&state_bg, &task_bg, |t| match result {
             Ok(report) => {
                 t.status = "done".to_string();
@@ -70,33 +81,44 @@ pub async fn import_files(
 }
 
 /// 浏览器文件选择器上传：multipart 里带 account_id、folder_id 与多个 files。
+///
+/// 每个文件**流式写到临时文件**（不在内存里囤），再交给 `import_paths` 处理：
+/// 这样一次选几百封、总量上 GB 的邮件也不会撑爆内存，也不会撞上请求体大小限制。
 pub async fn import_upload(
     State(state): State<SharedState>,
     mut multipart: Multipart,
 ) -> ApiResult<Json<TaskStatus>> {
     let mut account_id: Option<i64> = None;
     let mut folder_id: Option<i64> = None;
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut index = 0usize;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("上传内容解析失败: {e}")))?
-    {
+    let temp_dir = unique_upload_dir(&state);
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|err| ApiError::internal(format!("创建临时目录失败: {err}")))?;
+
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| {
+        // 连接被中断 / 请求体被拒绝时 axum 会在这里报错，浏览器侧通常只看到
+        // "Failed to fetch"，所以必须留下日志与可读原因。
+        tracing::warn!("上传解析失败（可能是连接中断或单次请求过大）: {e}");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        ApiError::bad_request(format!("上传中断（可重试，已成功的邮件不会重复）: {e}"))
+    })? {
         let name = field.name().unwrap_or_default().to_string();
         match name.as_str() {
             "account_id" => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|e| ApiError::bad_request(format!("account_id 读取失败: {e}")))?;
+                let text = field.text().await.map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    ApiError::bad_request(format!("account_id 读取失败: {e}"))
+                })?;
                 account_id = text.trim().parse().ok();
             }
             "folder_id" => {
-                let text = field
-                    .text()
-                    .await
-                    .map_err(|e| ApiError::bad_request(format!("folder_id 读取失败: {e}")))?;
+                let text = field.text().await.map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    ApiError::bad_request(format!("folder_id 读取失败: {e}"))
+                })?;
                 folder_id = text.trim().parse().ok();
             }
             "files" => {
@@ -104,13 +126,32 @@ pub async fn import_upload(
                     .file_name()
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "upload.eml".to_string());
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::bad_request(format!("文件读取失败: {e}")))?;
-                if crate::import::is_eml_name(&filename) {
-                    files.push((filename, data.to_vec()));
+                if !crate::import::is_eml_name(&filename) {
+                    let _ = field.bytes().await;
+                    continue;
                 }
+                index += 1;
+                let path = temp_dir.join(temp_file_name(index, &filename));
+                let mut file = tokio::fs::File::create(&path).await.map_err(|e| {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    ApiError::internal(format!("创建临时文件失败: {e}"))
+                })?;
+                let mut size: u64 = 0;
+                while let Some(chunk) = field.chunk().await.map_err(|e| {
+                    tracing::warn!("上传文件 {filename} 读取失败: {e}");
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    ApiError::bad_request(format!("文件 {filename} 上传中断: {e}"))
+                })? {
+                    file.write_all(&chunk).await.map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&temp_dir);
+                        ApiError::internal(format!("写入临时文件失败: {e}"))
+                    })?;
+                    size += chunk.len() as u64;
+                }
+                let _ = file.flush().await;
+                drop(file);
+                total_bytes += size;
+                paths.push(path);
             }
             _ => {
                 let _ = field.bytes().await;
@@ -118,12 +159,28 @@ pub async fn import_upload(
         }
     }
 
-    let account_id = account_id.ok_or_else(|| ApiError::bad_request("缺少 account_id"))?;
-    let folder_id = folder_id.ok_or_else(|| ApiError::bad_request("缺少 folder_id"))?;
-    validate_target(&state, account_id, folder_id)?;
-    if files.is_empty() {
+    let parsed_account = account_id.ok_or_else(|| {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        ApiError::bad_request("缺少 account_id")
+    })?;
+    let parsed_folder = folder_id.ok_or_else(|| {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        ApiError::bad_request("缺少 folder_id")
+    })?;
+    if let Err(err) = validate_target(&state, parsed_account, parsed_folder) {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return Err(err);
+    }
+    if paths.is_empty() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
         return Err(ApiError::bad_request("没有收到 .eml 文件"));
     }
+
+    tracing::info!(
+        "收到上传导入：{} 个 .eml（{:.1} MB），账户 {parsed_account} / 文件夹 {parsed_folder}",
+        paths.len(),
+        total_bytes as f64 / 1048576.0
+    );
 
     let task_id = tasks::create(&state, "import_upload");
     let state_bg = Arc::clone(&state);
@@ -131,13 +188,13 @@ pub async fn import_upload(
     tokio::task::spawn_blocking(move || {
         tasks::update(&state_bg, &task_bg, |t| {
             t.status = "running".to_string();
-            t.total = files.len() as i64;
+            t.total = paths.len() as i64;
         });
-        let result = crate::import::import_uploads(
+        let result = crate::import::import_paths(
             &state_bg,
-            account_id,
-            folder_id,
-            files,
+            parsed_account,
+            parsed_folder,
+            &paths,
             |report| {
                 tasks::update(&state_bg, &task_bg, |t| {
                     t.processed = report.success + report.skipped + report.failed;
@@ -148,6 +205,16 @@ pub async fn import_upload(
                 });
             },
         );
+        if let Ok(report) = &result {
+            tracing::info!(
+                "上传导入完成：成功 {} / 跳过 {} / 失败 {}",
+                report.success,
+                report.skipped,
+                report.failed
+            );
+        } else if let Err(err) = &result {
+            tracing::warn!("上传导入失败: {err:#}");
+        }
         tasks::update(&state_bg, &task_bg, |t| match result {
             Ok(report) => {
                 t.status = "done".to_string();
@@ -162,10 +229,48 @@ pub async fn import_upload(
                 t.errors.push(err.to_string());
             }
         });
+        let _ = std::fs::remove_dir_all(&temp_dir);
     });
 
-    let task = tasks::get(&state, &task_id).ok_or_else(|| ApiError::internal("任务创建失败"))?;
+    let task =
+        tasks::get(&state, &task_id).ok_or_else(|| ApiError::internal("任务创建失败"))?;
     Ok(Json(task))
+}
+
+/// 上传临时目录：放在数据目录下，启动时会被整体清理。
+fn unique_upload_dir(state: &AppState) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    state
+        .data_dir
+        .join("upload-tmp")
+        .join(format!("{}-{stamp}", std::process::id()))
+}
+
+/// 临时文件名：序号 + 截断后的原文件名。
+///
+/// 真实邮件文件名可能非常长（有的邮件客户端拿主题当文件名），直接拼进路径会撞上
+/// 单段 255 字节（Linux/overlayfs）或整路径 260 字符（Windows）的限制，报
+/// `File name too long (os error 36)`。这里统一截断到 40 个字符以内。
+fn temp_file_name(index: usize, original: &str) -> String {
+    let base = original.rsplit(['/', '\\']).next().unwrap_or("upload.eml").trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            '_'
+        } else {
+            c
+        })
+        .collect();
+    let limited: String = cleaned.chars().take(40).collect();
+    let limited = limited.trim_end_matches('.').trim();
+    if limited.is_empty() {
+        format!("{index:05}.eml")
+    } else {
+        format!("{index:05}-{limited}.eml")
+    }
 }
 
 /// 导入整个目录（可选递归）。
@@ -199,6 +304,16 @@ pub async fn import_folder(
                     },
                 )
             });
+        if let Ok(report) = &result {
+            tracing::info!(
+                "上传导入完成：成功 {} / 跳过 {} / 失败 {}",
+                report.success,
+                report.skipped,
+                report.failed
+            );
+        } else if let Err(err) = &result {
+            tracing::warn!("上传导入失败: {err:#}");
+        }
         tasks::update(&state_bg, &task_bg, |t| match result {
             Ok(report) => {
                 t.status = "done".to_string();

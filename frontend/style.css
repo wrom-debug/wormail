@@ -399,7 +399,42 @@ body.resizing iframe { pointer-events: none; }
 }
 .reader-head, .reader-meta, .attachments { flex-shrink: 0; }
 .reader-empty { color: var(--muted); text-align: center; margin-top: 80px; }
-.reader-head h1 { font-size: 19px; margin: 0 0 10px; line-height: 1.35; }
+.reader-head h1 { font-size: 19px; margin: 0 0 8px; line-height: 1.35; }
+.reader-headline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.reader-from {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reader-attach-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 11px;
+  font-size: 12px;
+  color: var(--text-soft);
+  border-color: var(--border);
+}
+.reader-attach-badge:hover { background: var(--soft); }
+.attach-badge-icon {
+  /* 收起详情时的附件图标：比文字大一号，方便一眼看到 */
+  font-size: 19px;
+  line-height: 1;
+}
+.attach-badge-text { white-space: nowrap; }
+.reader-details-toggle {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  font-size: 12px;
+}
 .reader-meta { font-size: 13px; color: var(--muted); display: grid; gap: 2px; margin-bottom: 12px; }
 .reader-meta b { color: var(--text); font-weight: 600; }
 .reader-toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; align-items: center; }
@@ -463,7 +498,7 @@ body.resizing iframe { pointer-events: none; }
   border-radius: var(--radius);
   padding: 16px;
   margin: 0;
-  font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 14px/1.75 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 /* 弹窗 */
@@ -875,22 +910,59 @@ html[data-theme="rose"] {
   font-size: 12px;
 }
 
-/* 设置 → 手机访问：网卡选择 */
-.ip-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 10px 0;
-}
-.ip-item {
+/* 设置 → 手机访问：网卡下拉选择 */
+.ip-select-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  margin: 10px 0;
   font-size: 13px;
-  cursor: pointer;
+  color: var(--muted);
 }
-.ip-item input { cursor: pointer; }
-.ip-item span { font-family: ui-monospace, Consolas, monospace; }
+.ip-select {
+  flex: 1;
+  max-width: 380px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+}
+.ip-select[hidden] { display: none; }
+
+/* 设置 → 当前配置：可折叠（默认收起） */
+.settings-collapsible > summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .5px;
+  text-transform: uppercase;
+  color: var(--muted);
+  user-select: none;
+  margin-bottom: 0;
+}
+.settings-collapsible > summary::-webkit-details-marker { display: none; }
+.settings-collapsible > summary::before {
+  content: '▸';
+  font-size: 12px;
+  color: var(--muted);
+  transition: transform .15s ease;
+}
+.settings-collapsible[open] > summary::before { transform: rotate(90deg); }
+.settings-collapsible[open] > summary { margin-bottom: 8px; }
+.summary-hint {
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+}
+.settings-collapsible .config-table { margin-top: 6px; }
 
 /* 局域网可访问但未设密码：顶部常驻警告条 */
 .lan-warning {

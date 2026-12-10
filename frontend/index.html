@@ -303,32 +303,6 @@
       <h2>设置</h2>
 
       <section class="settings-section">
-        <h3>访问密码</h3>
-        <div id="set-auth-status" class="hint-block">正在读取…</div>
-        <div class="settings-actions">
-          <button id="set-auth-password" type="button">设置 / 修改访问密码</button>
-          <button id="set-auth-logout" type="button" hidden>退出登录</button>
-          <button id="set-auth-disable" type="button" class="danger" hidden>关闭密码保护</button>
-        </div>
-        <div id="set-auth-hint" class="hint-block"></div>
-      </section>
-
-      <section class="settings-section">
-        <h3>当前配置</h3>
-        <table id="set-config-table" class="config-table"><tbody></tbody></table>
-        <div id="set-config-note" class="hint-block"></div>
-      </section>
-
-      <section class="settings-section">
-        <h3>手机访问</h3>
-        <div id="set-share-hint" class="hint-block">正在读取…</div>
-        <div id="set-ip-list" class="ip-list"></div>
-        <div class="settings-actions">
-          <button id="set-qr-open" type="button" hidden>显示二维码</button>
-        </div>
-      </section>
-
-      <section class="settings-section">
         <h3>数据</h3>
         <div class="settings-actions">
           <button id="set-import" type="button">导入 .eml</button>
@@ -346,6 +320,35 @@
         </div>
         <div class="hint-block">每次恢复备份前会自动保存当前数据；撤销会把数据换回恢复前的状态（可来回切换）。</div>
       </section>
+
+      <section class="settings-section">
+        <h3>访问密码</h3>
+        <div id="set-auth-status" class="hint-block">正在读取…</div>
+        <div class="settings-actions">
+          <button id="set-auth-password" type="button">设置 / 修改访问密码</button>
+          <button id="set-auth-logout" type="button" hidden>退出登录</button>
+          <button id="set-auth-disable" type="button" class="danger" hidden>关闭密码保护</button>
+        </div>
+        <div id="set-auth-hint" class="hint-block"></div>
+      </section>
+
+      <section class="settings-section">
+        <h3>手机访问</h3>
+        <div id="set-share-hint" class="hint-block">正在读取…</div>
+        <label class="ip-select-row">
+          网卡地址
+          <select id="set-ip-select" class="ip-select"></select>
+        </label>
+        <div class="settings-actions">
+          <button id="set-qr-open" type="button" hidden>显示二维码</button>
+        </div>
+      </section>
+
+      <details class="settings-section settings-collapsible" id="set-config-details">
+        <summary>当前配置<span class="summary-hint">数据目录、日志、监听地址等</span></summary>
+        <table id="set-config-table" class="config-table"><tbody></tbody></table>
+        <div id="set-config-note" class="hint-block"></div>
+      </details>
 
       <section class="settings-section">
         <h3>配色</h3>

@@ -62,7 +62,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         // 导入 / 导出 / 任务
         .route("/api/import/files", post(import_export::import_files))
         .route("/api/import/folder", post(import_export::import_folder))
-        .route("/api/import/upload", post(import_export::import_upload))
+        .route(
+            "/api/import/upload",
+            // 上传是流式落盘，单请求上限放宽到 256MB；前端仍会分批（每批约 16MB）
+            post(import_export::import_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
         .route("/api/export/snapshot", post(import_export::export_snapshot))
         .route("/api/folders/{id}/export.zip", get(import_export::export_folder_zip))
         .route("/api/import/backup/inspect", post(import_export::backup_inspect))

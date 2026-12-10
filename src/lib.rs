@@ -129,6 +129,8 @@ impl AppState {
         // 清理上次未完成的备份上传 / 流式导出临时文件
         let _ = std::fs::remove_dir_all(data_dir.join("backup-tmp"));
         let _ = std::fs::remove_dir_all(data_dir.join("tmp"));
+        // 上次导入中断可能留下临时文件
+        let _ = std::fs::remove_dir_all(data_dir.join("upload-tmp"));
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
             data_dir,
