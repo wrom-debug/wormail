@@ -87,7 +87,7 @@ var
   UninstallBtn, CancelBtn: TNewButton;
 begin
   Result := False;
-  Form := CreateCustomForm();
+  Form := CreateCustomForm;
   try
     Form.Caption := '卸载 wormail';
     Form.BorderStyle := bsDialog;
@@ -150,7 +150,7 @@ var
   OkBtn, CancelBtn: TNewButton;
 begin
   Result := False;
-  Form := CreateCustomForm();
+  Form := CreateCustomForm;
   try
     Form.Caption := '卸载 wormail';
     Form.BorderStyle := bsDialog;
