@@ -8,18 +8,31 @@ wormail 使用说明
    启动后会自动打开浏览器；没有自动打开就手动访问：
        http://127.0.0.1:8765
 
-   wormail 没有主窗口，任务栏里不会出现图标，界面就是浏览器里的页面。
+   wormail 没有主窗口，界面就是浏览器里的页面，右下角托盘里有它的图标：
+       左键双击  打开界面
+       右键菜单  打开 wormail / 仅本机访问 / 局域网可访问 /
+                 重置访问密码 / 退出
+   「退出」是真正关闭程序的方式，关掉浏览器不会退出（邮件定时收取还在跑）。
    同一时间只能运行一个实例，重复双击只会把已有页面再打开一次。
 
 2. 数据目录（数据库、密钥、日志都在这里）
-   Windows   %LOCALAPPDATA%\wormail
-   macOS     ~/Library/Application Support/wormail
-   Linux     ~/.local/share/wormail
+   默认就在程序旁边：<安装目录>\data
+   （想随程序/ U 盘一起搬走，直接拷整个安装目录即可）
+
+   如果安装目录不可写（例如装在 C:\Program Files 但不是以管理员运行），
+   程序会自动改用：%LOCALAPPDATA%\wormail
+   日志（server.log）里能看出实际用了哪一个目录。
+
+   从 1.2.0 升级上来的用户：如果 %LOCALAPPDATA%\wormail 里已经有数据库，
+   会继续用那里，不会另起一个空库；想搬到安装目录可以手动移动，或在
+   config.json 里写 "data_dir"。
 
    卸载时会询问「是否同时删除全部本地数据」（默认否）：
      选「否」→ 保留数据，重新安装后继续使用
-     选「是」→ 删除上面整个数据目录，以及配置文件目录
-               （Windows 下还有 %APPDATA%\wormail）
+     选「是」→ 删除下列目录中实际存在的：
+               <安装目录>\data
+               %LOCALAPPDATA%\wormail
+               %APPDATA%\wormail（config.json）
    注意：如果你在 config.json 里自定义过 data_dir，那个目录卸载时不会被
    自动识别，需要手动删除。
    换电脑迁移：连同 crypto.key 一起拷贝，否则已保存的邮箱密码需要重新填写。

@@ -1,8 +1,11 @@
 //! 运行配置：监听地址、数据目录、是否自动开浏览器。
 //!
-//! 取值优先级：**环境变量 > 配置文件 > 旧版 `./data` 目录 > 平台默认目录**。
-//! 这样开发时行为不变（仍是 `./data`），打包给普通用户时也不会因为
-//! 「当前工作目录不可写」而启动失败。
+//! 取值优先级：
+//! **环境变量 > 配置文件 > 旧版 `./data` > 程序所在目录下的 `data` > 平台默认目录**。
+//!
+//! 也就是说：便携版会把数据放在安装目录旁边（`<安装目录>\data`）；
+//! 如果安装目录不可写（例如装在 `C:\Program Files` 且不是管理员运行），
+//! 自动退到 `%LOCALAPPDATA%\wormail`，并在日志里说明原因。
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +28,10 @@ pub struct Config {
     pub config_path: PathBuf,
     /// 数据目录是否来自旧版 `./data`（用于日志提示）
     pub legacy_data_dir: bool,
+    /// 数据目录是否放在程序所在目录旁边（便携模式）
+    pub portable_data_dir: bool,
+    /// 为什么没能把数据放在安装目录（不可写时给出原因）
+    pub data_dir_fallback: Option<String>,
 }
 
 impl Config {
@@ -53,6 +60,8 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_BIND.to_string());
 
         // 配置文件里的相对路径按「配置文件所在目录」解析，环境变量的相对路径按当前目录解析
+        let mut portable_data_dir = false;
+        let mut data_dir_fallback = None;
         let (data_dir, legacy_data_dir) = if let Some(dir) = env_non_empty("WORMAIL_DATA") {
             (PathBuf::from(dir), false)
         } else if let Some(dir) = file_str("data_dir") {
@@ -66,7 +75,31 @@ impl Config {
         } else if Path::new(LEGACY_DATA_DIR).is_dir() {
             (PathBuf::from(LEGACY_DATA_DIR), true)
         } else {
-            (platform_data_dir(), false)
+            let platform = platform_data_dir();
+            if platform.join("wormail.db").exists() {
+                // 老版本（1.2.0 及更早）把数据放在用户目录：继续用，避免升级后
+                // 看起来「邮件全没了」。想搬去安装目录可以手动移动或改 data_dir。
+                (platform, false)
+            } else {
+                // 优先把数据放在程序旁边（安装目录下的 data）；装在 Program Files
+                // 这类不可写位置时自动退到用户目录
+                match program_dir() {
+                    Some(dir) => {
+                        let candidate = dir.join(LEGACY_DATA_DIR);
+                        if is_writable_dir(&candidate) {
+                            portable_data_dir = true;
+                            (candidate, false)
+                        } else {
+                            data_dir_fallback = Some(format!(
+                                "程序目录 {} 不可写（可能需要管理员权限），数据改放用户目录",
+                                dir.display()
+                            ));
+                            (platform, false)
+                        }
+                    }
+                    None => (platform, false),
+                }
+            }
         };
 
         let open_browser = env_non_empty("WORMAIL_OPEN_BROWSER")
@@ -80,8 +113,52 @@ impl Config {
             open_browser,
             config_path,
             legacy_data_dir,
+            portable_data_dir,
+            data_dir_fallback,
         }
     }
+}
+
+/// 程序自己所在的目录（`wormail.exe` 的父目录）。
+fn program_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+}
+
+/// 目录能不能真正写进去（建目录 + 写探针文件）。
+fn is_writable_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".wormail-write-test");
+    match std::fs::write(&probe, b"1") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 把监听地址写回配置文件（保留其它字段）。
+/// 环境变量 `WORMAIL_BIND` 优先级更高，写了也不会覆盖它。
+pub fn save_bind(config_path: &Path, bind: &str) -> anyhow::Result<()> {
+    let mut value: Value = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !value.is_object() {
+        value = serde_json::json!({});
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert("bind".to_string(), Value::String(bind.to_string()));
+    }
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(config_path, serde_json::to_vec_pretty(&value)?)?;
+    Ok(())
 }
 
 /// 数据目录里的日志文件。
@@ -166,6 +243,21 @@ mod tests {
         assert!(bind_is_loopback("::1:8765"));
         assert!(!bind_is_loopback("0.0.0.0:8765"));
         assert!(!bind_is_loopback("192.168.1.5:8765"));
+    }
+
+    #[test]
+    fn save_bind_writes_and_preserves_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.json");
+        save_bind(&path, "0.0.0.0:9000").unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["bind"], "0.0.0.0:9000");
+
+        std::fs::write(&path, r#"{"data_dir":"/x","bind":"127.0.0.1:1"}"#).unwrap();
+        save_bind(&path, "127.0.0.1:8765").unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["bind"], "127.0.0.1:8765");
+        assert_eq!(value["data_dir"], "/x", "其它字段不能被覆盖掉");
     }
 
     #[test]

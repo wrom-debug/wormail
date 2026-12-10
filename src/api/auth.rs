@@ -32,6 +32,29 @@ const SESSION_DAYS: i64 = 30;
 /// 连续失败次数 / 锁定截止时间（单用户应用，全局计数即可）
 static FAILURES: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
 
+/// 是否已经设置过访问密码（托盘菜单据此决定「重置访问密码」是否可用）。
+pub fn password_is_set(state: &AppState) -> bool {
+    match state.db.lock() {
+        Ok(conn) => queries::get_setting(&conn, PASSWORD_KEY)
+            .ok()
+            .flatten()
+            .is_some(),
+        Err(_) => false,
+    }
+}
+
+/// 托盘「重置访问密码」：删除密码与全部会话，并解除失败锁定。
+/// 之后打开界面会回到「设置访问密码」流程。
+pub fn reset_password(state: &AppState) -> anyhow::Result<()> {
+    {
+        let conn = state.db.lock().unwrap();
+        queries::delete_setting(&conn, PASSWORD_KEY)?;
+        queries::delete_all_auth_sessions(&conn)?;
+    }
+    *FAILURES.lock().unwrap() = (0, None);
+    Ok(())
+}
+
 const MAX_FAILURES: u32 = 5;
 const LOCK_SECS: u64 = 60;
 
@@ -55,7 +78,7 @@ fn now_secs() -> i64 {
 }
 
 fn bind_info(state: &AppState) -> (String, bool) {
-    (state.bind.clone(), state.loopback)
+    (state.bind_string(), state.is_loopback())
 }
 
 fn cookie_secure() -> bool {

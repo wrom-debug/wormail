@@ -2041,6 +2041,63 @@ async fn request_with_cookie(
     (status, value, set_cookie, location)
 }
 
+/// 托盘「重置访问密码」：清掉密码与会话，界面回到「设置密码」状态。
+#[tokio::test]
+async fn tray_reset_password_clears_password_and_sessions() {
+    let app = new_app();
+
+    let (status, value, set_cookie, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(json!({ "password": "first-pass-1" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "设置密码失败: {value}");
+    let session = set_cookie
+        .expect("应返回会话 Cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 有密码时未带会话会被拦
+    let (status, _) = send(&app, "GET", "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 托盘里点「重置访问密码」
+    wormail::api::auth::reset_password(&app.state).expect("重置密码");
+
+    let (_, state) = send(&app, "GET", "/api/auth/state", None).await;
+    assert_eq!(state["enabled"], false, "重置后应回到未设置密码状态");
+
+    // 会话表已被清空
+    {
+        let conn = app.state.db.lock().unwrap();
+        let sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM auth_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sessions, 0, "重置密码应清空所有会话");
+    }
+    let _ = &session;
+
+    // 重置后没有密码：不带 Cookie 也能访问
+    let (status, _) = send(&app, "GET", "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 可以重新设置密码
+    let (status, value, _, _) = request_with_cookie(
+        &app,
+        "POST",
+        "/api/auth/password",
+        Some(json!({ "password": "second-pass-2" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "重新设置密码失败: {value}");
+}
+
 #[tokio::test]
 async fn auth_password_then_login_and_logout() {
     let app = new_app();

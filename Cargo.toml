@@ -1,6 +1,6 @@
 [package]
 name = "wormail"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 
 [dependencies]
@@ -35,6 +35,10 @@ vendored-openssl = ["native-tls/vendored"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# 把图标嵌进 exe（只在 Windows 目标下需要）
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 [dev-dependencies]
 http-body-util = "0.1"

@@ -11,6 +11,22 @@ use wormail::db::queries;
 use wormail::instance::{self, Instance};
 use wormail::{build_app, AppState};
 
+#[cfg(windows)]
+type TrayRequest = wormail::tray::Request;
+
+// 非 Windows 平台没有托盘，但主循环的 match 分支要保持同一套形状
+#[cfg(not(windows))]
+#[allow(dead_code)]
+enum TrayRequest {
+    SetBind {
+        bind: String,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+    },
+    ResetPassword {
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+}
+
 /// 日志实际写入的位置（主日志打不开时会退到临时目录）。
 struct LogTarget {
     path: PathBuf,
@@ -172,6 +188,12 @@ async fn run(config: Config, log: &LogTarget) -> Result<()> {
     if config.legacy_data_dir {
         tracing::info!("检测到旧版 ./data 目录，继续使用它以保留原有数据");
     }
+    if config.portable_data_dir {
+        tracing::info!("便携模式：数据目录与程序放在一起（{}）", config.data_dir.display());
+    }
+    if let Some(reason) = &config.data_dir_fallback {
+        tracing::warn!("{reason}：{}", config.data_dir.display());
+    }
     tracing::info!(
         "数据目录: {}（监听: {}，日志: {}）",
         config.data_dir.display(),
@@ -199,141 +221,270 @@ async fn run(config: Config, log: &LogTarget) -> Result<()> {
         }
     };
 
-    let state = AppState::with_bind(&config.data_dir, &config.bind)
+    let state = AppState::from_config(&config)
         .with_context(|| format!("初始化数据目录 {} 失败", config.data_dir.display()))?;
     let app = build_app(state.clone());
 
-    // 定时 POP3 收取：间隔读设置项 pop3_interval_minutes（0 = 关闭）
-    {
-        let scheduler_state = state.clone();
-        tokio::spawn(async move {
-            let mut last_run = std::time::Instant::now();
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    spawn_scheduler(state.clone());
 
-                let interval_minutes = {
-                    let conn = scheduler_state.db.lock().unwrap();
-                    queries::get_settings(&conn)
-                        .ok()
-                        .and_then(|map| map.get("pop3_interval_minutes").cloned())
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .unwrap_or(0)
-                };
-                if interval_minutes == 0 {
-                    last_run = std::time::Instant::now();
-                    continue;
-                }
-                if last_run.elapsed() < std::time::Duration::from_secs(interval_minutes * 60) {
-                    continue;
-                }
-                last_run = std::time::Instant::now();
+    let (quit_tx, mut quit_rx) = tokio::sync::oneshot::channel::<()>();
+    #[allow(unused_mut)]
+    let mut quit_tx = Some(quit_tx);
+    // 非 Windows 没有托盘：把 sender 留着，让 quit_rx 永远不触发
+    #[cfg(not(windows))]
+    let _keep_quit = quit_tx.take();
+    let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel::<TrayRequest>();
+    let _keep_requests = request_tx.clone();
 
-                let account_ids: Vec<i64> = {
-                    let conn = scheduler_state.db.lock().unwrap();
-                    queries::list_accounts(&conn)
-                        .map(|list| {
-                            list.into_iter()
-                                .filter(|account| {
-                                    matches!(account.protocol.as_str(), "pop3" | "imap")
-                                        && account.is_active
-                                })
-                                .map(|account| account.id)
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
+    let mut current_bind = config.bind.clone();
+    let mut pending_reply: Option<std::sync::mpsc::Sender<Result<String, String>>> = None;
+    let mut tray_started = false;
+    let mut first_run = true;
 
-                for account_id in account_ids {
-                    let st = scheduler_state.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        let protocol = {
-                            let conn = st.db.lock().unwrap();
-                            queries::get_account(&conn, account_id)
-                                .ok()
-                                .flatten()
-                                .map(|account| account.protocol)
-                        };
-                        match protocol.as_deref() {
-                            Some("imap") => wormail::mail::imap_sync::sync_account(&st, account_id)
-                                .map(|report| report.inserted),
-                            _ => wormail::mail::pop3_sync::sync_account(&st, account_id)
-                                .map(|report| report.inserted),
-                        }
-                    })
-                    .await;
-                    let health = match &result {
-                        Ok(Ok(_)) => Ok(()),
-                        Ok(Err(err)) => Err(format!("{err:#}")),
-                        Err(err) => Err(format!("定时收取任务异常: {err}")),
-                    };
-                    match result {
-                        Ok(Ok(inserted)) => {
-                            tracing::info!("定时收取账户 {account_id}：新增 {inserted} 封")
-                        }
-                        Ok(Err(err)) => tracing::warn!("定时收取账户 {account_id} 失败: {err:#}"),
-                        Err(err) => tracing::warn!("定时收取任务异常: {err}"),
-                    }
-                    // 记录连接健康状态，供界面提示
-                    {
-                        let conn = scheduler_state.db.lock().unwrap();
-                        let _ = match health {
-                            Ok(()) => queries::record_account_ok(&conn, account_id),
-                            Err(message) => {
-                                queries::record_account_error(&conn, account_id, &message)
-                            }
-                        };
-                    }
+    'outer: loop {
+        let (listener, port_fallback) = match bind_listener(&current_bind).await {
+            Ok(value) => value,
+            Err(err) => {
+                if let Some(reply) = pending_reply.take() {
+                    let _ = reply.send(Err(format!("{err:#}")));
                 }
+                // 切到局域网失败时退回本机，保证应用还能用
+                if !config::bind_is_loopback(&current_bind) {
+                    let port = port_of(&current_bind);
+                    current_bind = format!("127.0.0.1:{port}");
+                    tracing::warn!("绑定 {current_bind} 失败（{err:#}），已退回仅本机访问");
+                    continue 'outer;
+                }
+                return Err(err);
             }
-        });
-    }
-
-    let (listener, port_fallback) = bind_listener(&config.bind).await?;
-    let addr = listener.local_addr()?;
-    if port_fallback {
-        tracing::warn!("端口被占用，已改用系统分配的端口 {addr}");
-    }
-    let url = browse_url(&config.bind, Some(addr));
-    // 记下真实地址，供「再次双击」时打开正确的页面
-    instance::write_url(&config.data_dir, &url);
-
-    let loopback = config::bind_is_loopback(&config.bind);
-    tracing::info!(
-        "wormail 已启动: {url} （数据目录: {}，日志: {}）",
-        config.data_dir.display(),
-        log.path.display()
-    );
-
-    if !loopback {
-        // 绑定到局域网但没设密码：界面上会提示，日志里也留一条明确的警告
-        let has_password = {
-            let conn = state.db.lock().unwrap();
-            queries::get_setting(&conn, "auth_password_hash")
-                .ok()
-                .flatten()
-                .is_some()
         };
-        if !has_password {
-            tracing::warn!(
-                "当前绑定 {}，同网段设备都能访问，但还没有设置访问密码：\
-                 请在本机打开 {url} → 设置 → 访问密码，设置后再用手机访问",
-                config.bind
-            );
+
+        let addr = listener.local_addr()?;
+        if port_fallback {
+            tracing::warn!("端口被占用，已改用系统分配的端口 {addr}");
         }
-    }
+        let url = browse_url(&current_bind, Some(addr));
+        let actual_bind = actual_bind_string(&current_bind, addr);
+        state.set_bind(&actual_bind);
+        instance::write_url(&config.data_dir, &url);
+        tracing::info!(
+            "wormail 已启动: {url} （监听: {}，数据目录: {}，日志: {}）",
+            state.bind_string(),
+            config.data_dir.display(),
+            log.path.display()
+        );
 
-    if config.open_browser {
-        let url = url.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            if let Err(err) = open::that(&url) {
-                tracing::info!("无法自动打开浏览器（{err}），请手动访问 {url}");
+        warn_if_lan_without_password(&state, &url);
+
+        if let Some(reply) = pending_reply.take() {
+            let _ = reply.send(Ok(url.clone()));
+        }
+
+        #[cfg(windows)]
+        if !tray_started {
+            tray_started = true;
+            if let Some(tx) = quit_tx.take() {
+                if let Err(err) = wormail::tray::spawn(
+                    url.clone(),
+                    tx,
+                    state.clone(),
+                    request_tx.clone(),
+                ) {
+                    tracing::warn!("托盘启动失败（{err}），将只在后台运行");
+                }
             }
-        });
-    }
+        } else {
+            wormail::tray::update_url(&url);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tray_started;
+            tray_started = true;
+        }
 
-    axum::serve(listener, app).await?;
-    Ok(())
+        if first_run {
+            first_run = false;
+            if config.open_browser {
+                let url = url.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    if let Err(err) = open::that(&url) {
+                        tracing::info!("无法自动打开浏览器（{err}），请手动访问 {url}");
+                    }
+                });
+            }
+        }
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let serve_app = app.clone();
+        let mut serve_task = tokio::spawn(async move {
+            axum::serve(listener, serve_app)
+                .with_graceful_shutdown(async move {
+                    let mut stop_rx = stop_rx;
+                    let _ = stop_rx.wait_for(|stop| *stop).await;
+                })
+                .await
+        });
+
+        loop {
+            tokio::select! {
+                result = &mut serve_task => {
+                    match result {
+                        Ok(Ok(())) => return Ok(()),
+                        Ok(Err(err)) => return Err(err.into()),
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                _ = &mut quit_rx => {
+                    let _ = stop_tx.send(true);
+                    let _ = serve_task.await;
+                    tracing::info!("收到托盘退出请求，已关闭服务");
+                    return Ok(());
+                }
+                command = request_rx.recv() => {
+                    match command {
+                        Some(TrayRequest::ResetPassword { reply }) => {
+                            let result = wormail::api::auth::reset_password(&state)
+                                .map_err(|err| format!("{err:#}"));
+                            match &result {
+                                Ok(()) => tracing::warn!("已通过托盘重置访问密码，所有会话已失效"),
+                                Err(err) => tracing::error!("重置访问密码失败: {err}"),
+                            }
+                            let _ = reply.send(result);
+                        }
+                        Some(TrayRequest::SetBind { bind, reply }) => {
+                            tracing::info!("收到托盘切换监听地址请求: {bind}");
+                            let _ = stop_tx.send(true);
+                            let _ = serve_task.await;
+                            pending_reply = Some(reply);
+                            current_bind = bind;
+                            continue 'outer;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+
+    }
+}
+
+fn port_of(bind: &str) -> String {
+    bind
+        .rsplit_once(':')
+        .map(|(_, port)| port.to_string())
+        .unwrap_or_else(|| "8765".to_string())
+}
+
+/// 保留请求里的 host（0.0.0.0 / 127.0.0.1），端口用实际绑定到的端口。
+fn actual_bind_string(requested: &str, addr: std::net::SocketAddr) -> String {
+    let host = requested
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or("127.0.0.1");
+    format!("{host}:{}", addr.port())
+}
+
+fn warn_if_lan_without_password(state: &AppState, url: &str) {
+    if state.is_loopback() {
+        return;
+    }
+    let has_password = {
+        let conn = state.db.lock().unwrap();
+        queries::get_setting(&conn, "auth_password_hash")
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    if !has_password {
+        tracing::warn!(
+            "当前绑定 {}，同网段设备都能访问，但还没有设置访问密码：\
+             请在本机打开 {url} → 设置 → 访问密码，设置后再用手机访问",
+            state.bind_string()
+        );
+    }
+}
+
+fn spawn_scheduler(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut last_run = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+
+            let interval_minutes = {
+                let conn = state.db.lock().unwrap();
+                queries::get_settings(&conn)
+                    .ok()
+                    .and_then(|map| map.get("pop3_interval_minutes").cloned())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            if interval_minutes == 0 {
+                last_run = std::time::Instant::now();
+                continue;
+            }
+            if last_run.elapsed() < std::time::Duration::from_secs(interval_minutes * 60) {
+                continue;
+            }
+            last_run = std::time::Instant::now();
+
+            let account_ids: Vec<i64> = {
+                let conn = state.db.lock().unwrap();
+                queries::list_accounts(&conn)
+                    .map(|list| {
+                        list.into_iter()
+                            .filter(|account| {
+                                matches!(account.protocol.as_str(), "pop3" | "imap")
+                                    && account.is_active
+                            })
+                            .map(|account| account.id)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+
+            for account_id in account_ids {
+                let st = state.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let protocol = {
+                        let conn = st.db.lock().unwrap();
+                        queries::get_account(&conn, account_id)
+                            .ok()
+                            .flatten()
+                            .map(|account| account.protocol)
+                    };
+                    match protocol.as_deref() {
+                        Some("imap") => {
+                            wormail::mail::imap_sync::sync_account(&st, account_id)
+                                .map(|report| report.inserted)
+                        }
+                        _ => wormail::mail::pop3_sync::sync_account(&st, account_id)
+                            .map(|report| report.inserted),
+                    }
+                })
+                .await;
+                let health = match &result {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(err)) => Err(format!("{err:#}")),
+                    Err(err) => Err(format!("定时收取任务异常: {err}")),
+                };
+                match result {
+                    Ok(Ok(inserted)) => {
+                        tracing::info!("定时收取账户 {account_id}：新增 {inserted} 封")
+                    }
+                    Ok(Err(err)) => tracing::warn!("定时收取账户 {account_id} 失败: {err:#}"),
+                    Err(err) => tracing::warn!("定时收取任务异常: {err}"),
+                }
+                {
+                    let conn = state.db.lock().unwrap();
+                    let _ = match health {
+                        Ok(()) => queries::record_account_ok(&conn, account_id),
+                        Err(message) => queries::record_account_error(&conn, account_id, &message),
+                    };
+                }
+            }
+        }
+    });
 }
 
 /// 浏览器用的地址：绑定 0.0.0.0 / :: 时改用 127.0.0.1 更可靠。
@@ -342,10 +493,7 @@ fn browse_url(bind: &str, actual: Option<std::net::SocketAddr>) -> String {
         Some(addr) if addr.ip().is_unspecified() => format!("http://127.0.0.1:{}", addr.port()),
         Some(addr) => format!("http://{addr}"),
         None => {
-            let port = bind
-                .rsplit_once(':')
-                .map(|(_, port)| port.to_string())
-                .unwrap_or_else(|| "8765".to_string());
+            let port = port_of(bind);
             format!("http://127.0.0.1:{port}")
         }
     }

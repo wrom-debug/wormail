@@ -1,4 +1,4 @@
-# wormail v1.2.0
+# wormail v1.2.1
 
 本地优先的多账户邮件客户端：Rust 后端 + 浏览器前端，单个可执行文件，数据全部存在本地 SQLite。
 
@@ -28,8 +28,18 @@ WORMAIL_BIND=0.0.0.0:8765 ./target/debug/wormail
 
 首次请在本机打开 `http://127.0.0.1:8765` 设置访问密码，再用手机访问 `http://<局域网IP>:8765`。
 
-## 未发布改动（在 v1.2.0 之后，尚未升版本号）
+## v1.2.1 更新摘要
 
+- **Windows 托盘**：右下角托盘图标常驻，左键双击打开界面，右键菜单
+  - 打开 wormail / **仅本机访问（127.0.0.1）** / **局域网可访问（0.0.0.0）**（打勾显示当前状态，切换后立即重绑监听器，不需要重启）
+  - **重置访问密码…**：清空密码与所有会话（含失败锁定计数），确认框在「局域网可访问」时会额外警告
+  - 退出：真正关闭程序（关浏览器不会退出，定时收信仍在跑）
+  - 切换绑定会写回 `config.json`；若绑定来自环境变量 `WORMAIL_BIND`，会提示「本次有效，下次以环境变量为准」
+- **数据放在安装目录**：默认 `<安装目录>\data`，整个安装目录可以直接拷走/U 盘携带
+  - 安装目录不可写时（如装在 `C:\Program Files` 且非管理员）自动退到 `%LOCALAPPDATA%\wormail`，日志写明原因
+  - 从 1.2.0 升级：用户目录里已有旧库就继续用，不会另起空库
+  - 卸载时「删除全部本地数据」会同时处理 `<安装目录>\data`、`%LOCALAPPDATA%\wormail`、`%APPDATA%\wormail`
+- **安装包中文化 + 图标**：安装向导改为简体中文（内置 `ChineseSimplified.isl`）；新增信封图标，同时用于 exe、开始菜单/桌面快捷方式、安装包本身和托盘
 - **清理历史软删除残留**：`is_deleted = 1` 的老数据在界面上看不见但一直占着库和备份，现在会在以下时机自动 `DELETE` 掉：
   - 启动/重开数据库时（升级老库自动生效）
   - 全量导出 / 生成安全副本前（备份包里不再带残留）
@@ -37,7 +47,7 @@ WORMAIL_BIND=0.0.0.0:8765 ./target/debug/wormail
   - 同时移除已废弃的 `soft_delete()` / `clear_folder_messages()`，删除只有「移入废件箱」和「彻底删除」两条路
   - 新增 `PRAGMA secure_delete = ON`：彻底删除时把旧内容清零，而不是只标成空闲页
 - **打包友好（不再依赖开发环境的环境变量）**：所有环境变量都有默认值，目标机器不设也能直接跑
-  - 数据目录改为「环境变量 → config.json → 旧版 `./data` → 平台默认目录」，不再假设当前工作目录可写（双击启动时 CWD 常常是 `System32` / `/`）
+  - 数据目录改为「环境变量 → config.json → 旧版 `./data` → 用户目录旧库 → 安装目录 `data` → 平台默认目录」，不再假设当前工作目录可写（双击启动时 CWD 常常是 `System32` / `/`）
   - 新增可选配置文件 `config.json`（平台配置目录），支持 `bind` / `data_dir` / `open_browser`
   - 端口被占用时自动改用系统分配的端口，不再启动即失败
   - 日志同时写 `<数据目录>/server.log`（>5MB 自动轮转），解决打包后没有控制台的问题
@@ -246,13 +256,17 @@ src/
 │   └── smtp_send.rs   # SMTP 发送
 ├── import.rs          # 导入流程
 ├── instance.rs        # 单实例文件锁 / server.url
+├── tray.rs            # Windows 托盘（图标 / 右键菜单，仅 cfg(windows)）
 └── export.rs          # 导出 / 备份 / 恢复 / 预览
 frontend/              # index.html / style.css / app.js
 tests/api_tests.rs     # 端到端测试
 scripts/gen_fixtures.py# 生成样例 .eml
 scripts/package.sh     # 打包成可直接运行的 tar.gz / zip / .app
 scripts/package-windows.ps1         # 本地 Windows 出安装包
-packaging/windows/wormail.iss       # Inno Setup 安装包脚本
+packaging/windows/wormail.iss       # Inno Setup 安装包脚本（简体中文）
+packaging/windows/wormail.ico       # 程序/快捷方式/安装包图标
+packaging/windows/ChineseSimplified.isl  # 安装向导中文
+scripts/gen_icon.py                 # 生成 .ico（无第三方依赖）
 packaging/common/                   # 安装包共用文案（如何运行 / config 示例）
 .github/workflows/                  # CI：Windows 安装包 + 单元测试
 Dockerfile / compose.yaml / dev.sh  # 开发环境
@@ -288,8 +302,11 @@ Dockerfile / compose.yaml / dev.sh  # 开发环境
 - 数据目录（决定数据库、`crypto.key`、`server.log` 的位置）依次尝试：
   1. 环境变量 `WORMAIL_DATA`
   2. 配置文件里的 `data_dir`（相对路径按配置文件所在目录解析）
-  3. 旧版工作目录下的 `./data`（存在就继续用，保证升级不丢数据）
-  4. 平台默认目录：Linux `~/.local/share/wormail`、macOS `~/Library/Application Support/wormail`、Windows `%LOCALAPPDATA%\wormail`
+  3. 旧版工作目录下的 `./data`（存在就继续用，保证开发/升级不丢数据）
+  4. 用户目录下已有旧库 `%LOCALAPPDATA%\wormail\wormail.db`（1.2.0 及更早的位置，继续用）
+  5. **程序所在目录下的 `data`**（便携模式：数据跟着安装目录走，Windows 默认就是这里）
+  6. 平台默认目录：Linux `~/.local/share/wormail`、macOS `~/Library/Application Support/wormail`、Windows `%LOCALAPPDATA%\wormail`
+  - 步骤 5 会先做一次「建目录 + 写探针文件」的可写性检查：装在 `C:\Program Files` 又不以管理员运行时自动跳到步骤 6，日志里写明原因
 - 日志：同时写 stdout 与 `<数据目录>/server.log`（超过 5MB 自动留一份 `.log.1`；数据目录不可写时退到系统临时目录的 `wormail-server.log`）
 - 单实例：同一个数据目录同时只能跑一个进程；再次双击/启动只会把已有页面重新打开
 
@@ -312,7 +329,8 @@ Dockerfile / compose.yaml / dev.sh  # 开发环境
 
 安装包行为（`packaging/windows/wormail.iss`）：
 
-- 装到 `%LOCALAPPDATA%\Programs\wormail`，**不需要管理员权限、不弹 UAC**
+- 装到 `%LOCALAPPDATA%\Programs\wormail`，**不需要管理员权限、不弹 UAC**；安装目录可自选，数据默认在该目录下的 `data`
+- 安装向导为**简体中文**，含程序图标
 - 开始菜单快捷方式；桌面快捷方式为可选项
 - 覆盖安装 / 卸载前自动 `taskkill` 掉正在运行的实例（否则 exe 被占用）
 - 卸载时弹窗询问「是否同时删除全部本地数据」，**默认否**（避免误删邮件）：选「是」则删除
@@ -339,7 +357,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ./dev.sh run cargo test
 ```
 
-当前：**47 个测试全部通过**（19 个单元 + 28 个集成），覆盖：
+当前：**49 个测试全部通过**（20 个单元 + 29 个集成），覆盖：
 
 - 密码加解密、hex、SHA-256 兜底
 - .eml 解析：GBK 中文、HTML、附件、无 Message-ID、Received 时间兜底、损坏输入
@@ -360,6 +378,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 - 软删除清理：启动时清除老库残留、导出快照不含残留、恢复老备份后不残留、删除流程不产生软删除
 - 打包友好配置：监听地址 loopback 判断、平台目录可用性
 - 单实例：同一数据目录第二次获取锁被拒、`server.url` 读写与非法内容忽略
+- 托盘「重置访问密码」：清空密码与会话、可重新设置密码；`config.json` 写回 bind 时保留其它字段
 
 ---
 
@@ -387,4 +406,4 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 ---
 
-*文档版本：v1.2.0*
+*文档版本：v1.2.1*

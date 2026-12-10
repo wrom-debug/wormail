@@ -10,11 +10,14 @@ pub mod db;
 pub mod export;
 pub mod import;
 pub mod instance;
+#[cfg(windows)]
+pub mod tray;
 pub mod mail;
 pub mod models;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -28,18 +31,60 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub crypto: crypto::Crypto,
     pub tasks: Mutex<HashMap<String, TaskStatus>>,
-    /// 实际监听地址（登录页文案与局域网提示用）
-    pub bind: String,
-    /// 监听地址是否只对本机开放
-    pub loopback: bool,
+    /// 当前监听地址（托盘切「仅本机 / 局域网」时会变）
+    pub bind: Mutex<String>,
+    /// 当前监听地址是否只对本机开放
+    loopback: AtomicBool,
+    /// 配置文件路径（托盘改绑定后写回这里）
+    pub config_path: PathBuf,
+    /// 绑定地址是否来自环境变量（环境变量优先，写回配置下次启动不生效）
+    pub bind_from_env: bool,
 }
 
 impl AppState {
     pub fn new(data_dir: impl AsRef<Path>) -> Result<Arc<Self>> {
-        Self::with_bind(data_dir, config::DEFAULT_BIND)
+        Self::build(data_dir, config::DEFAULT_BIND, PathBuf::new(), false)
     }
 
     pub fn with_bind(data_dir: impl AsRef<Path>, bind: &str) -> Result<Arc<Self>> {
+        Self::build(data_dir, bind, PathBuf::new(), false)
+    }
+
+    pub fn from_config(config: &config::Config) -> Result<Arc<Self>> {
+        let bind_from_env = std::env::var("WORMAIL_BIND")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        Self::build(
+            &config.data_dir,
+            &config.bind,
+            config.config_path.clone(),
+            bind_from_env,
+        )
+    }
+
+    /// 当前监听地址。
+    pub fn bind_string(&self) -> String {
+        self.bind.lock().unwrap().clone()
+    }
+
+    /// 是否只监听本机。
+    pub fn is_loopback(&self) -> bool {
+        self.loopback.load(Ordering::Relaxed)
+    }
+
+    /// 运行时切换监听地址（真正重绑监听器在 main 里做）。
+    pub fn set_bind(&self, bind: &str) {
+        *self.bind.lock().unwrap() = bind.to_string();
+        self.loopback
+            .store(config::bind_is_loopback(bind), Ordering::Relaxed);
+    }
+
+    fn build(
+        data_dir: impl AsRef<Path>,
+        bind: &str,
+        config_path: PathBuf,
+        bind_from_env: bool,
+    ) -> Result<Arc<Self>> {
         let data_dir = data_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("无法创建数据目录 {}", data_dir.display()))?;
@@ -69,8 +114,10 @@ impl AppState {
             data_dir,
             crypto,
             tasks: Mutex::new(HashMap::new()),
-            bind: bind.to_string(),
-            loopback: config::bind_is_loopback(bind),
+            bind: Mutex::new(bind.to_string()),
+            loopback: AtomicBool::new(config::bind_is_loopback(bind)),
+            config_path,
+            bind_from_env,
         }))
     }
 

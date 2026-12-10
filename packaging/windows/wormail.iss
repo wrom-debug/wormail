@@ -4,7 +4,7 @@
 ; 也可以在有 Inno Setup 的 Windows 上直接编译本文件（缺省参数见下）。
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\stage"
@@ -42,7 +42,12 @@ WizardStyle=modern
 SetupLogging=yes
 AllowNoIcons=yes
 UninstallDisplayName={#AppName} {#AppVersion}
+; 安装包自己的图标
+SetupIconFile=wormail.ico
 UninstallDisplayIcon={app}\{#AppExeName}
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
@@ -73,32 +78,44 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir, ConfigDir: String;
+  AppDataDir, UserDataDir, ConfigDir, Locations: String;
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
 
-  DataDir := ExpandConstant('{localappdata}\wormail');
+  { 数据可能在两个地方：安装目录\data（便携模式）或 %LOCALAPPDATA%\wormail }
+  AppDataDir := ExpandConstant('{app}\data');
+  UserDataDir := ExpandConstant('{localappdata}\wormail');
   ConfigDir := ExpandConstant('{appdata}\wormail');
 
-  if (not DirExists(DataDir)) and (not DirExists(ConfigDir)) then
+  if (not DirExists(AppDataDir)) and (not DirExists(UserDataDir))
+     and (not DirExists(ConfigDir)) then
     Exit;
+
+  Locations := '';
+  if DirExists(AppDataDir) then
+    Locations := Locations + '  ' + AppDataDir + #13#10;
+  if DirExists(UserDataDir) then
+    Locations := Locations + '  ' + UserDataDir + #13#10;
+  if DirExists(ConfigDir) then
+    Locations := Locations + '  ' + ConfigDir + #13#10;
 
   { 默认按钮是「否」：卸载默认保留数据，避免误删邮件 }
   if MsgBox(
        '是否同时删除 wormail 的全部本地数据？' + #13#10#13#10 +
        '将删除：邮件、账户与已保存的密码、通讯录、设置、日志。' + #13#10 +
-       '位置：' + DataDir + #13#10#13#10 +
+       '位置：' + #13#10 + Locations + #13#10 +
        '选择「否」会保留数据，重新安装后可以继续使用。' + #13#10 +
        '（如果你曾修改 config.json 里的 data_dir，那个自定义目录需要手动删除。）',
        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
     Exit;
 
-  DelTree(DataDir, True, True, True);
+  DelTree(AppDataDir, True, True, True);
+  DelTree(UserDataDir, True, True, True);
   DelTree(ConfigDir, True, True, True);
 
-  if DirExists(DataDir) then
+  if DirExists(AppDataDir) or DirExists(UserDataDir) then
     MsgBox(
-      '数据目录未能完全删除（可能仍被其他程序占用）：' + #13#10 + DataDir,
+      '数据目录未能完全删除（可能仍被其他程序占用）：' + #13#10 + Locations,
       mbError, MB_OK);
 end;
