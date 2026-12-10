@@ -348,6 +348,10 @@ pub async fn sync(
             Err(err) => Some(Some(format!("{err:#}"))),
         };
 
+        if let Ok((inserted, skipped, failed, _)) = &result {
+            state_bg.publish(crate::events::MailEvent::synced(id, *inserted, *skipped, *failed));
+        }
+
         super::tasks::update(&state_bg, &task_bg, |task| match result {
             Ok((inserted, skipped, failed, errors)) => {
                 task.status = "done".to_string();

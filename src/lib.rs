@@ -9,6 +9,7 @@ pub mod autostart;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod events;
 pub mod export;
 pub mod import;
 pub mod instance;
@@ -47,6 +48,8 @@ pub struct AppState {
     pub portable_data_dir: bool,
     /// 没能放到安装目录时的原因
     pub data_dir_fallback: Option<String>,
+    /// 新邮件事件广播（SSE）
+    pub events: tokio::sync::broadcast::Sender<events::MailEvent>,
 }
 
 impl AppState {
@@ -90,6 +93,11 @@ impl AppState {
     /// 是否只监听本机。
     pub fn is_loopback(&self) -> bool {
         self.loopback.load(Ordering::Relaxed)
+    }
+
+    /// 广播一个事件（没有订阅者时忽略错误）。
+    pub fn publish(&self, event: events::MailEvent) {
+        let _ = self.events.send(event);
     }
 
     /// 运行时切换监听地址（真正重绑监听器在 main 里做）。
@@ -143,6 +151,7 @@ impl AppState {
             data_dir_source: config::DataDirSource::Platform,
             portable_data_dir: false,
             data_dir_fallback: None,
+            events: tokio::sync::broadcast::channel(64).0,
         }))
     }
 

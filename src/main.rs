@@ -460,11 +460,13 @@ fn spawn_scheduler(state: Arc<AppState>) {
                     };
                     match protocol.as_deref() {
                         Some("imap") => {
-                            wormail::mail::imap_sync::sync_account(&st, account_id)
-                                .map(|report| report.inserted)
+                            wormail::mail::imap_sync::sync_account(&st, account_id).map(|r| {
+                                (r.inserted, r.skipped, r.failed)
+                            })
                         }
-                        _ => wormail::mail::pop3_sync::sync_account(&st, account_id)
-                            .map(|report| report.inserted),
+                        _ => wormail::mail::pop3_sync::sync_account(&st, account_id).map(|r| {
+                            (r.inserted, r.skipped, r.failed)
+                        }),
                     }
                 })
                 .await;
@@ -473,9 +475,19 @@ fn spawn_scheduler(state: Arc<AppState>) {
                     Ok(Err(err)) => Err(format!("{err:#}")),
                     Err(err) => Err(format!("定时收取任务异常: {err}")),
                 };
-                match result {
-                    Ok(Ok(inserted)) => {
-                        tracing::info!("定时收取账户 {account_id}：新增 {inserted} 封")
+                match &result {
+                    Ok(Ok((inserted, skipped, failed))) => {
+                        tracing::info!(
+                            "定时收取账户 {account_id}：新增 {inserted} 封（跳过 {skipped}，失败 {failed}）"
+                        );
+                        if *inserted > 0 {
+                            state.publish(wormail::events::MailEvent::synced(
+                                account_id,
+                                *inserted,
+                                *skipped,
+                                *failed,
+                            ));
+                        }
                     }
                     Ok(Err(err)) => tracing::warn!("定时收取账户 {account_id} 失败: {err:#}"),
                     Err(err) => tracing::warn!("定时收取任务异常: {err}"),

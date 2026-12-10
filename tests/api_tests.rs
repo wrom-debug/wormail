@@ -2042,6 +2042,38 @@ async fn request_with_cookie(
 }
 
 /// 托盘「重置访问密码」：清掉密码与会话，界面回到「设置密码」状态。
+/// 新邮件 SSE：连接返回 text/event-stream，事件广播能被订阅者收到。
+#[tokio::test]
+async fn mail_events_sse_stream_and_broadcast() {
+    let app = new_app();
+
+    let request = Request::builder()
+        .uri("/api/events")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "content-type: {content_type}"
+    );
+
+    // 广播：手动模拟一次收取完成
+    let mut receiver = app.state.events.subscribe();
+    app.state
+        .publish(wormail::events::MailEvent::synced(1, 3, 2, 0));
+    let event = receiver.recv().await.expect("应收到事件");
+    assert_eq!(event.kind, "sync");
+    assert_eq!(event.inserted, 3);
+    assert_eq!(event.skipped, 2);
+}
+
 /// /api/config：设置页「当前配置」用的信息。
 #[tokio::test]
 async fn config_endpoint_reports_paths_and_sources() {

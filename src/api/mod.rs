@@ -3,6 +3,7 @@ pub mod auth;
 pub mod config;
 pub mod contacts;
 pub mod error;
+pub mod events;
 pub mod folders;
 pub mod import_export;
 pub mod messages;
@@ -77,6 +78,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/tasks/{id}", get(import_export::task_status))
         // 设置
         .route("/api/settings", get(settings::get_all).put(settings::put_all))
+        // 新邮件事件（SSE）
+        .route("/api/events", get(events::stream))
         // 当前配置 / 手机访问二维码
         .route("/api/config", get(config::get))
         .route("/api/qr.svg", get(qr::svg))

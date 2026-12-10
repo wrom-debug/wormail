@@ -258,6 +258,7 @@ function childFolders(accountId, parentId) {
 function renderSidebar() {
   const sidebar = $('sidebar-content');
   sidebar.replaceChildren();
+  updateTitleUnread();
 
   if (!state.accounts.length) {
     sidebar.append(el('div', { class: 'sidebar-empty' }, '还没有账户，点击右上角「新建账户」开始。'));
@@ -2848,6 +2849,7 @@ $('btn-settings').addEventListener('click', async () => {
   }
   openModal('modal-settings');
   loadAuthState().then(loadConfigSection);
+  renderNotifySetting();
 });
 
 $('set-load-images').addEventListener('change', (event) => {
@@ -2879,6 +2881,148 @@ $('set-save').addEventListener('click', async () => {
 });
 
 applyTheme(currentTheme());
+
+// ---------------------------------------------------------------- 新邮件提醒（SSE + 桌面通知）
+
+const NOTIFY_PREF_KEY = 'wormail.notify';
+
+function notifySupported() {
+  return typeof window.Notification === 'function' && window.isSecureContext;
+}
+
+function notificationsEnabled() {
+  try {
+    return localStorage.getItem(NOTIFY_PREF_KEY) === '1';
+  } catch (_) {
+    return false;
+  }
+}
+
+function setNotifyPref(value) {
+  try { localStorage.setItem(NOTIFY_PREF_KEY, value ? '1' : '0'); } catch (_) { /* 忽略 */ }
+}
+
+function renderNotifySetting() {
+  const box = $('set-notify');
+  const hint = $('set-notify-hint');
+  if (!box || !hint) return;
+
+  if (!notifySupported()) {
+    box.checked = false;
+    box.disabled = true;
+    hint.textContent = window.isSecureContext
+      ? '当前浏览器不支持桌面通知。'
+      : '桌面通知需要安全上下文：请用 http://127.0.0.1:8765 打开本机页面（局域网 IP 的 http 页面浏览器不允许通知）。';
+    return;
+  }
+
+  box.disabled = false;
+  box.checked = notificationsEnabled() && Notification.permission === 'granted';
+  if (Notification.permission === 'denied') {
+    hint.textContent = '通知权限已被浏览器拒绝，请在地址栏左侧的站点设置里重新允许。';
+  } else if (!box.checked) {
+    hint.textContent = '开启后，页面在后台（最小化/切走）收到新邮件时会弹系统通知；页面在前台时只用页面内提示。';
+  } else {
+    hint.textContent = '已开启：页面在后台时收到新邮件会弹系统通知。';
+  }
+}
+
+// 标题显示未读总数：有未读时是「(3) wormail」
+function updateTitleUnread() {
+  let unread = 0;
+  for (const folders of Object.values(state.folders || {})) {
+    for (const folder of folders) {
+      if (folder.type === 'inbox') unread += folder.unread_count || 0;
+    }
+  }
+  document.title = unread > 0 ? `(${unread}) wormail` : 'wormail';
+}
+
+function notifyNewMail(count, accountName) {
+  if (!notificationsEnabled()) return;
+  if (!notifySupported() || Notification.permission !== 'granted') return;
+  if (!document.hidden) return; // 前台只弹页面内提示，避免双重打扰
+  try {
+    const note = new Notification(`收到 ${count} 封新邮件`, {
+      body: accountName,
+      tag: 'wormail-new-mail',
+      silent: false,
+    });
+    note.onclick = () => {
+      window.focus();
+      note.close();
+    };
+  } catch (_) { /* 某些环境禁止构造 Notification，忽略 */ }
+}
+
+let mailEvents = null;
+
+async function handleMailEvent(data) {
+  const inserted = Number(data.inserted || 0);
+  const account = (state.accounts || []).find((a) => a.id === data.account_id);
+  const name = account
+    ? (account.display_name || account.email_address)
+    : '邮箱';
+
+  if (inserted > 0) {
+    toast(`收到 ${inserted} 封新邮件（${name}）`, false, 6000);
+    notifyNewMail(inserted, name);
+  }
+
+  // 刷新侧栏计数与标题未读
+  await loadAccounts();
+
+  // 正在读信/写信时不打断，只更新计数；否则直接刷新当前列表
+  const composing = !$('compose-view').hidden;
+  const reading = Boolean(state.currentDetail);
+  if (!composing && !reading) {
+    await loadMessages();
+  }
+}
+
+function startMailEvents() {
+  if (mailEvents || typeof window.EventSource !== 'function') return;
+  mailEvents = new EventSource('/api/events');
+  mailEvents.addEventListener('mail', (event) => {
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch (_) {
+      return;
+    }
+    handleMailEvent(data).catch(() => { /* 刷新失败不影响后续事件 */ });
+  });
+  // 断线由 EventSource 自动重连；重连成功后会重新收到 hello
+  mailEvents.addEventListener('hello', () => {
+    if (state.auth && state.auth.enabled && !state.auth.authenticated) return;
+  });
+}
+
+$('set-notify').addEventListener('change', async (event) => {
+  const box = event.target;
+  if (!box.checked) {
+    setNotifyPref(false);
+    renderNotifySetting();
+    return;
+  }
+  if (!notifySupported()) {
+    box.checked = false;
+    renderNotifySetting();
+    return;
+  }
+  let permission = Notification.permission;
+  if (permission === 'default') {
+    permission = await Notification.requestPermission().catch(() => 'denied');
+  }
+  if (permission !== 'granted') {
+    box.checked = false;
+    setNotifyPref(false);
+    toast('浏览器没有授予通知权限，无法开启桌面通知', true);
+  } else {
+    setNotifyPref(true);
+  }
+  renderNotifySetting();
+});
 
 // ---------------------------------------------------------------- 访问密码
 
@@ -3134,6 +3278,23 @@ window.addEventListener('resize', () => {
 // ---------------------------------------------------------------- 启动
 
 $('lan-warning-set').addEventListener('click', () => openPasswordDialog());
+startMailEvents();
+
+// 长时间在后台时 SSE 可能被系统挂起，切回页面补一次数据
+let hiddenSince = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    hiddenSince = Date.now();
+    return;
+  }
+  const away = hiddenSince ? Date.now() - hiddenSince : 0;
+  hiddenSince = 0;
+  if (away > 30 * 1000) {
+    loadAccounts().then(() => {
+      if (!state.currentDetail && $('compose-view').hidden) loadMessages();
+    }).catch(() => {});
+  }
+});
 
 
 loadAuthState();
