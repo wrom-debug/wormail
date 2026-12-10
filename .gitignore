@@ -21,3 +21,6 @@ node_modules
 
 # 打包产物
 /dist
+
+# 本地产出的 Windows 安装包（正式产物在 GitHub Release / artifact）
+/dist-windows
