@@ -87,13 +87,9 @@ var
   UninstallBtn, CancelBtn: TNewButton;
 begin
   Result := False;
-  Form := CreateCustomForm;
+  Form := CreateCustomForm(430, 190, False, True);
   try
     Form.Caption := '卸载 wormail';
-    Form.BorderStyle := bsDialog;
-    Form.Position := poScreenCenter;
-    Form.ClientWidth := ScaleX(430);
-    Form.ClientHeight := ScaleY(180);
 
     Head := TNewStaticText.Create(Form);
     Head.Parent := Form;
@@ -110,7 +106,7 @@ begin
     Body.Left := ScaleX(20);
     Body.Top := ScaleY(56);
     Body.Width := Form.ClientWidth - ScaleX(40);
-    Body.Height := ScaleY(60);
+    Body.Height := ScaleY(64);
     Body.AutoSize := False;
     Body.WordWrap := True;
     Body.Caption := '程序文件会被删除。' + #13#10 +
@@ -121,23 +117,26 @@ begin
     CancelBtn.Parent := Form;
     CancelBtn.Caption := '取消';
     CancelBtn.ModalResult := mrCancel;
+    CancelBtn.Cancel := True;
+    CancelBtn.Default := True;
     CancelBtn.Width := ScaleX(90);
+    CancelBtn.Height := ScaleY(25);
     CancelBtn.Left := Form.ClientWidth - ScaleX(20) - CancelBtn.Width;
     CancelBtn.Top := Form.ClientHeight - ScaleY(18) - CancelBtn.Height;
-    CancelBtn.Default := True;
 
     UninstallBtn := TNewButton.Create(Form);
     UninstallBtn.Parent := Form;
     UninstallBtn.Caption := '卸载';
     UninstallBtn.ModalResult := mrOk;
     UninstallBtn.Width := ScaleX(90);
+    UninstallBtn.Height := ScaleY(25);
     UninstallBtn.Left := CancelBtn.Left - ScaleX(8) - UninstallBtn.Width;
     UninstallBtn.Top := CancelBtn.Top;
 
-    Form.ShowModal;
-    Result := Form.ModalResult = mrOk;
+    if Form.ShowModal() = mrOk then
+      Result := True;
   finally
-    Form.Free;
+    Form.Free();
   end;
 end;
 
@@ -150,13 +149,9 @@ var
   OkBtn, CancelBtn: TNewButton;
 begin
   Result := False;
-  Form := CreateCustomForm;
+  Form := CreateCustomForm(460, 250, False, True);
   try
     Form.Caption := '卸载 wormail';
-    Form.BorderStyle := bsDialog;
-    Form.Position := poScreenCenter;
-    Form.ClientWidth := ScaleX(460);
-    Form.ClientHeight := ScaleY(240);
 
     Head := TNewStaticText.Create(Form);
     Head.Parent := Form;
@@ -181,7 +176,7 @@ begin
     KeepRadio := TNewRadioButton.Create(Form);
     KeepRadio.Parent := Form;
     KeepRadio.Left := ScaleX(20);
-    KeepRadio.Top := ScaleY(98);
+    KeepRadio.Top := ScaleY(100);
     KeepRadio.Width := Form.ClientWidth - ScaleX(40);
     KeepRadio.Caption := '保留本地数据（重新安装后可以继续使用）';
     KeepRadio.Checked := True;
@@ -189,7 +184,7 @@ begin
     DeleteRadio := TNewRadioButton.Create(Form);
     DeleteRadio.Parent := Form;
     DeleteRadio.Left := ScaleX(20);
-    DeleteRadio.Top := ScaleY(126);
+    DeleteRadio.Top := ScaleY(128);
     DeleteRadio.Width := Form.ClientWidth - ScaleX(40);
     DeleteRadio.Caption := '删除全部本地数据（不可恢复）';
 
@@ -197,7 +192,9 @@ begin
     CancelBtn.Parent := Form;
     CancelBtn.Caption := '取消';
     CancelBtn.ModalResult := mrCancel;
+    CancelBtn.Cancel := True;
     CancelBtn.Width := ScaleX(90);
+    CancelBtn.Height := ScaleY(25);
     CancelBtn.Left := Form.ClientWidth - ScaleX(20) - CancelBtn.Width;
     CancelBtn.Top := Form.ClientHeight - ScaleY(18) - CancelBtn.Height;
 
@@ -205,19 +202,19 @@ begin
     OkBtn.Parent := Form;
     OkBtn.Caption := '确定';
     OkBtn.ModalResult := mrOk;
+    OkBtn.Default := True;
     OkBtn.Width := ScaleX(90);
+    OkBtn.Height := ScaleY(25);
     OkBtn.Left := CancelBtn.Left - ScaleX(8) - OkBtn.Width;
     OkBtn.Top := CancelBtn.Top;
-    OkBtn.Default := True;
 
-    Form.ShowModal;
-    if Form.ModalResult = mrOk then
+    if Form.ShowModal() = mrOk then
     begin
       KeepLocalData := KeepRadio.Checked;
       Result := True;
     end;
   finally
-    Form.Free;
+    Form.Free();
   end;
 end;
 
