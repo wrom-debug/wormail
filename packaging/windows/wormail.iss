@@ -32,8 +32,8 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ; Rust 1.98 起只支持 Windows 10/11
 MinVersion=10.0
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
 OutputBaseFilename=wormail-{#AppVersion}-windows-x64-setup
 Compression=lzma2/max
