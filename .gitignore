@@ -24,3 +24,7 @@ node_modules
 
 # 本地产出的 Windows 安装包（正式产物在 GitHub Release / artifact）
 /dist-windows
+
+# Python 缓存
+__pycache__/
+*.pyc
