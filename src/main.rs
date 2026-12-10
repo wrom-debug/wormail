@@ -154,11 +154,13 @@ fn init_logging(data_dir: &Path) -> LogTarget {
 
 #[tokio::main]
 async fn main() {
+    // 开机自启动（托盘勾选后由注册表拉起）时不自动打开浏览器
+    let autostart = std::env::args().any(|arg| arg == "--autostart");
     let config = Config::load();
     let log = init_logging(&config.data_dir);
     let data_dir = config.data_dir.clone();
 
-    if let Err(err) = run(config, &log).await {
+    if let Err(err) = run(config, autostart, &log).await {
         let message = format!(
             "wormail 启动失败：{err:#}\n\n数据目录：{}\n日志：{}\n\n\
              可以尝试：\n\
@@ -175,7 +177,7 @@ async fn main() {
     }
 }
 
-async fn run(config: Config, log: &LogTarget) -> Result<()> {
+async fn run(config: Config, autostart: bool, log: &LogTarget) -> Result<()> {
     tracing::info!(
         "配置文件: {}（{}）",
         config.config_path.display(),
@@ -185,6 +187,9 @@ async fn run(config: Config, log: &LogTarget) -> Result<()> {
             "不存在，使用默认值"
         }
     );
+    if autostart {
+        tracing::info!("由开机自启动拉起，不自动打开浏览器");
+    }
     if config.legacy_data_dir {
         tracing::info!("检测到旧版 ./data 目录，继续使用它以保留原有数据");
     }
@@ -212,7 +217,7 @@ async fn run(config: Config, log: &LogTarget) -> Result<()> {
         Instance::AlreadyRunning(url) => {
             let url = url.unwrap_or_else(|| browse_url(&config.bind, None));
             tracing::info!("wormail 已在运行：{url}（本次启动只打开页面）");
-            if config.open_browser {
+            if config.open_browser && !autostart {
                 if let Err(err) = open::that(&url) {
                     tracing::info!("无法自动打开浏览器（{err}），请手动访问 {url}");
                 }
@@ -304,7 +309,7 @@ async fn run(config: Config, log: &LogTarget) -> Result<()> {
 
         if first_run {
             first_run = false;
-            if config.open_browser {
+            if config.open_browser && !autostart {
                 let url = url.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(400)).await;

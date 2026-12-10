@@ -1,6 +1,6 @@
 [package]
 name = "wormail"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 
 [dependencies]
@@ -10,6 +10,7 @@ anyhow = "1.0.105"
 base64 = "0.22"
 axum = { version = "0.8", features = ["json", "multipart"] }
 getrandom = "0.3"
+if-addrs = "0.13"
 mail-parser = { version = "1.0", features = ["full_encoding"] }
 mime_guess = "2.0.5"
 open = "5.4.5"

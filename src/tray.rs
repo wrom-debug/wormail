@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::api::auth;
+use crate::autostart;
 use crate::config;
 use crate::AppState;
 
@@ -68,6 +69,7 @@ const ID_BIND_LOCAL: usize = 1010;
 const ID_BIND_LAN: usize = 1011;
 const ID_RESET_PASSWORD: usize = 1020;
 const ID_SHOW_QR: usize = 1030;
+const ID_AUTOSTART: usize = 1040;
 const ID_QUIT: usize = 1100;
 
 /// 托盘需要主进程做的事。
@@ -397,6 +399,7 @@ unsafe fn show_menu(hwnd: Hwnd) {
     let local_item = wide("仅本机访问（127.0.0.1）");
     let lan_item = wide("局域网可访问（0.0.0.0）");
     let qr_item = wide("显示局域网二维码…");
+    let autostart_item = wide("开机自启动");
     let reset_item = wide("重置访问密码…");
     let quit_item = wide("退出");
 
@@ -417,6 +420,12 @@ unsafe fn show_menu(hwnd: Hwnd) {
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_SHOW_QR, qr_item.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | if autostart::is_enabled() { MF_CHECKED } else { 0 },
+            ID_AUTOSTART,
+            autostart_item.as_ptr(),
+        );
         AppendMenuW(
             menu,
             MF_STRING | if has_password { 0 } else { MF_GRAYED },
@@ -447,6 +456,7 @@ unsafe fn show_menu(hwnd: Hwnd) {
             ID_BIND_LOCAL => switch_bind(hwnd, context, true),
             ID_BIND_LAN => switch_bind(hwnd, context, false),
             ID_SHOW_QR => show_qr_page(hwnd),
+            ID_AUTOSTART => toggle_autostart(hwnd),
             ID_RESET_PASSWORD => reset_password(hwnd, context),
             ID_QUIT => request_quit(hwnd, context),
             _ => {}
@@ -581,6 +591,35 @@ fn reset_password(hwnd: Hwnd, context: &Arc<Context>) {
         Err(_) => {
             unsafe {
                 message_box(hwnd, "重置超时，请稍后重试。", "wormail", MB_OK | MB_ICONERROR);
+            }
+        }
+    }
+}
+
+/// 开机自启动开关：写/删当前用户的 Run 注册表项。
+fn toggle_autostart(hwnd: Hwnd) {
+    let enabled = autostart::is_enabled();
+    let result = autostart::set(!enabled);
+    match result {
+        Ok(()) => {
+            tracing::info!("开机自启动已{}", if enabled { "关闭" } else { "开启" });
+            let text = if enabled {
+                "已关闭开机自启动。"
+            } else {
+                "已开启开机自启动。\n\n下次登录 Windows 时会自动在后台启动 wormail（不会自动打开浏览器），\
+                 右下角托盘里可以看到图标。"
+            };
+            unsafe { message_box(hwnd, text, "wormail", MB_OK | MB_ICONINFORMATION) };
+        }
+        Err(err) => {
+            tracing::warn!("切换开机自启动失败: {err}");
+            unsafe {
+                message_box(
+                    hwnd,
+                    &format!("切换开机自启动失败：{err}"),
+                    "wormail",
+                    MB_OK | MB_ICONERROR,
+                );
             }
         }
     }

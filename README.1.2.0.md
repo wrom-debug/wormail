@@ -1,4 +1,4 @@
-# wormail v1.2.2
+# wormail v1.2.3
 
 本地优先的多账户邮件客户端：Rust 后端 + 浏览器前端，单个可执行文件，数据全部存在本地 SQLite。
 
@@ -27,6 +27,22 @@ WORMAIL_BIND=0.0.0.0:8765 ./target/debug/wormail
 ```
 
 首次请在本机打开 `http://127.0.0.1:8765` 设置访问密码，再用手机访问 `http://<局域网IP>:8765`。
+
+## v1.2.3 更新摘要
+
+- **设置 → 当前配置**：完整展示「实际在用」的配置，不用再猜
+  - 数据目录 + **来源**（环境变量 / 配置文件 / 旧版 `./data` / 用户目录旧库 / 便携 / 平台默认）+ 回退原因
+  - 程序位置、配置文件路径（是否存在）、日志路径、监听地址（是否仅本机、是否来自环境变量）、版本与平台
+  - 每行都可「复制」；新增只读接口 `GET /api/config`
+- **手机访问二维码支持多网卡**：设置页列出本机所有局域网 IPv4（附网卡名，优先 Wi-Fi/有线，docker/虚拟网卡排后），选一个再生成二维码；`/api/qr.svg?ip=` 与 `/qr?ip=` 只接受本机真实 IP
+  - 设置页不再内嵌二维码图片，避免拉长页面；改为「显示二维码」按钮打开扫码页
+  - 仅本机访问时直接提示先切到局域网，不再展示无用的 loopback 地址
+- **托盘「开机自启动」**：勾选写当前用户 `HKCU\...\Run`（免管理员），带 `--autostart` 启动时不自动开浏览器
+- **卸载流程重做**：两个自定义界面，都支持取消
+  1. 「确定要卸载 wormail 吗？」→ 取消即关闭卸载程序
+  2. 「本地数据怎么处理？」→ 保留（默认）/ 删除全部，确定后才真正删除，取消同样放弃卸载
+  - 静默卸载按默认「保留数据」处理
+- 测试 51 个（20 单元 + 31 集成）
 
 ## v1.2.2 更新摘要
 
@@ -260,7 +276,7 @@ src/
 │   ├── schema.sql     # 表结构（含 contacts / contact_groups / pop3_seen / pop3_uids）
 │   ├── mod.rs         # 连接、迁移、默认文件夹
 │   └── queries.rs     # 全部 SQL
-├── api/               # accounts / contacts / folders / messages / import_export / settings
+├── api/               # accounts / contacts / folders / messages / import_export / settings / config / qr
 ├── mail/
 │   ├── parser.rs      # .eml 解析（Date 缺失用 Received 兜底）
 │   ├── pop3_sync.rs   # POP3 收取（UIDL 增量 + 并行）
@@ -268,6 +284,7 @@ src/
 │   └── smtp_send.rs   # SMTP 发送
 ├── import.rs          # 导入流程
 ├── instance.rs        # 单实例文件锁 / server.url
+├── autostart.rs       # Windows 开机自启动（HKCU Run，仅 cfg(windows)）
 ├── tray.rs            # Windows 托盘（图标 / 右键菜单，仅 cfg(windows)）
 └── export.rs          # 导出 / 备份 / 恢复 / 预览
 frontend/              # index.html / style.css / app.js
@@ -346,7 +363,7 @@ Dockerfile / compose.yaml / dev.sh  # 开发环境
 - 安装向导为**简体中文**，含程序图标
 - 开始菜单快捷方式；桌面快捷方式为可选项
 - 覆盖安装 / 卸载前自动 `taskkill` 掉正在运行的实例（否则 exe 被占用）
-- 卸载窗口上有勾选项「卸载后同时删除本地数据」，**默认不勾**（避免误删邮件）：勾上才会删除
+- 卸载分两个界面：确认卸载 → 选择「保留/删除本地数据」，两步都能取消；只有选「删除」并确定才删
   `<安装目录>\data`、`%LOCALAPPDATA%\wormail`、`%APPDATA%\wormail`（config.json）；
   在 `config.json` 里自定义过 `data_dir` 的目录无法自动识别，需手动删除
 - `RUSTFLAGS=-C target-feature=+crt-static`：VC++ 运行时静态链接，目标机不用装 VC++ 运行库
@@ -370,7 +387,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ./dev.sh run cargo test
 ```
 
-当前：**50 个测试全部通过**（20 个单元 + 30 个集成），覆盖：
+当前：**51 个测试全部通过**（20 个单元 + 31 个集成），覆盖：
 
 - 密码加解密、hex、SHA-256 兜底
 - .eml 解析：GBK 中文、HTML、附件、无 Message-ID、Received 时间兜底、损坏输入
@@ -392,7 +409,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 - 打包友好配置：监听地址 loopback 判断、平台目录可用性
 - 单实例：同一数据目录第二次获取锁被拒、`server.url` 读写与非法内容忽略
 - 托盘「重置访问密码」：清空密码与会话、可重新设置密码；`config.json` 写回 bind 时保留其它字段
-- 手机访问二维码：SVG 接口与 `/qr` 页面、`share_url` 字段
+- 手机访问二维码：SVG 接口与 `/qr` 页面、`share_url` 字段、`/api/config` 的路径/来源字段、指定不存在网卡 IP 时回落
 
 ---
 
@@ -420,4 +437,4 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 ---
 
-*文档版本：v1.2.2*
+*文档版本：v1.2.3*

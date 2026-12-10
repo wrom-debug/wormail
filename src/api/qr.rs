@@ -3,23 +3,43 @@
 //! 二维码里编码的是「手机要访问的地址」：绑定局域网时是 `http://<局域网IP>:端口`，
 //! 仅本机时是 `http://127.0.0.1:端口`（页面会提示先切到局域网）。
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+
+use std::collections::HashMap;
 
 use super::auth;
 use super::tasks::SharedState;
 use crate::config;
 
-/// 当前实例对外/对手机使用的地址。
-fn share_target(state: &SharedState) -> (String, bool) {
-    let bind = state.bind_string();
-    let port = bind
+fn port_of(state: &SharedState) -> u16 {
+    state
+        .bind_string()
         .rsplit_once(':')
         .and_then(|(_, port)| port.parse::<u16>().ok())
-        .unwrap_or(8765);
+        .unwrap_or(8765)
+}
+
+/// 当前实例对外/对手机使用的地址。
+///
+/// 多网卡时可以用 `?ip=` 指定用哪一块网卡的地址（设置页里让用户选）；
+/// 只接受本机真实拥有的局域网 IP，避免被拿来生成任意 URL 的二维码。
+fn share_target(state: &SharedState, requested: Option<&str>) -> (String, bool) {
+    let port = port_of(state);
     let loopback = state.is_loopback();
-    (config::share_url(&bind, port), loopback)
+    if loopback {
+        return (config::share_url(&state.bind_string(), port), true);
+    }
+    if let Some(ip) = requested {
+        let known = config::lan_addresses()
+            .into_iter()
+            .any(|(_, local)| local.to_string() == ip);
+        if known {
+            return (format!("http://{ip}:{port}"), false);
+        }
+    }
+    (config::share_url(&state.bind_string(), port), false)
 }
 
 fn render_svg(text: &str, size: u32) -> Result<String, String> {
@@ -34,8 +54,11 @@ fn render_svg(text: &str, size: u32) -> Result<String, String> {
 }
 
 /// GET /api/qr.svg —— 返回二维码图片（SVG）。
-pub async fn svg(State(state): State<SharedState>) -> Response {
-    let (url, _) = share_target(&state);
+pub async fn svg(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (url, _) = share_target(&state, query.get("ip").map(String::as_str));
     match render_svg(&url, 512) {
         Ok(svg) => (
             StatusCode::OK,
@@ -51,8 +74,11 @@ pub async fn svg(State(state): State<SharedState>) -> Response {
 }
 
 /// GET /qr —— 给托盘「显示局域网二维码」用的独立页面。
-pub async fn page(State(state): State<SharedState>) -> Response {
-    let (url, loopback) = share_target(&state);
+pub async fn page(
+    State(state): State<SharedState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (url, loopback) = share_target(&state, query.get("ip").map(String::as_str));
     let has_password = auth::password_is_set(&state);
 
     let svg = render_svg(&url, 320).unwrap_or_default();
@@ -61,7 +87,7 @@ pub async fn page(State(state): State<SharedState>) -> Response {
     } else if !has_password {
         "还没有设置访问密码：手机扫码后会直接进入，建议先在「设置 → 访问密码」里设置。"
     } else {
-        "手机需要和这台电脑连同一个 Wi-Fi；打开后会要求输入访问密码。"
+        "手机需要和这台电脑连同一个 Wi-Fi；打开后会要求输入访问密码。<br>如果电脑有多块网卡，可在「设置 → 手机访问」里换一个 IP 再打开。"
     };
 
     let html = format!(

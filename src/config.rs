@@ -19,6 +19,37 @@ pub const CONFIG_FILE: &str = "config.json";
 /// 旧版本使用的工作目录数据目录名。
 const LEGACY_DATA_DIR: &str = "data";
 
+/// 数据目录最终来自哪一级配置（用来说明「为什么是这个目录」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DataDirSource {
+    /// 环境变量 WORMAIL_DATA
+    Env,
+    /// config.json 的 data_dir
+    ConfigFile,
+    /// 旧版工作目录下的 ./data
+    Legacy,
+    /// 用户目录里的旧库（1.2.0 及更早的位置，升级保留）
+    UserLegacy,
+    /// 程序所在目录下的 data（便携）
+    Portable,
+    /// 平台默认目录
+    #[default]
+    Platform,
+}
+
+impl DataDirSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            DataDirSource::Env => "环境变量 WORMAIL_DATA",
+            DataDirSource::ConfigFile => "配置文件 data_dir",
+            DataDirSource::Legacy => "旧版 ./data",
+            DataDirSource::UserLegacy => "用户目录旧库（升级保留）",
+            DataDirSource::Portable => "便携（程序所在目录）",
+            DataDirSource::Platform => "平台默认目录",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
@@ -33,6 +64,8 @@ pub struct Config {
     pub portable_data_dir: bool,
     /// 为什么没能把数据放在安装目录（不可写时给出原因）
     pub data_dir_fallback: Option<String>,
+    /// 数据目录来源
+    pub data_dir_source: DataDirSource,
 }
 
 impl Config {
@@ -63,9 +96,12 @@ impl Config {
         // 配置文件里的相对路径按「配置文件所在目录」解析，环境变量的相对路径按当前目录解析
         let mut portable_data_dir = false;
         let mut data_dir_fallback = None;
+        let mut data_dir_source = DataDirSource::Platform;
         let (data_dir, legacy_data_dir) = if let Some(dir) = env_non_empty("WORMAIL_DATA") {
+            data_dir_source = DataDirSource::Env;
             (PathBuf::from(dir), false)
         } else if let Some(dir) = file_str("data_dir") {
+            data_dir_source = DataDirSource::ConfigFile;
             let path = PathBuf::from(dir);
             let path = if path.is_absolute() {
                 path
@@ -74,10 +110,12 @@ impl Config {
             };
             (path, false)
         } else if Path::new(LEGACY_DATA_DIR).is_dir() {
+            data_dir_source = DataDirSource::Legacy;
             (PathBuf::from(LEGACY_DATA_DIR), true)
         } else {
             let platform = platform_data_dir();
             if platform.join("wormail.db").exists() {
+                data_dir_source = DataDirSource::UserLegacy;
                 // 老版本（1.2.0 及更早）把数据放在用户目录：继续用，避免升级后
                 // 看起来「邮件全没了」。想搬去安装目录可以手动移动或改 data_dir。
                 (platform, false)
@@ -89,6 +127,7 @@ impl Config {
                         let candidate = dir.join(LEGACY_DATA_DIR);
                         if is_writable_dir(&candidate) {
                             portable_data_dir = true;
+                            data_dir_source = DataDirSource::Portable;
                             (candidate, false)
                         } else {
                             data_dir_fallback = Some(format!(
@@ -116,6 +155,7 @@ impl Config {
             legacy_data_dir,
             portable_data_dir,
             data_dir_fallback,
+            data_dir_source,
         }
     }
 }
@@ -169,14 +209,67 @@ pub fn lan_ip() -> Option<IpAddr> {
     socket.local_addr().ok().map(|addr| addr.ip())
 }
 
+/// 本机所有可用的局域网 IPv4（多网卡时会有多个），附带网卡名。
+///
+/// 会尽量把「最可能是 Wi-Fi / 有线」的排前面：私有网段加分，docker / 虚拟网卡 /
+/// 回环 / 链路本地减分（仍然保留，用户可以在设置里自己选）。
+pub fn lan_addresses() -> Vec<(String, IpAddr)> {
+    let mut scored: Vec<(i32, String, IpAddr)> = Vec::new();
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for interface in interfaces {
+            if interface.is_loopback() {
+                continue;
+            }
+            let IpAddr::V4(ip) = interface.ip() else {
+                continue;
+            };
+            if ip.is_loopback() || ip.is_link_local() {
+                continue;
+            }
+            let name = interface.name.clone();
+            let lowered = name.to_lowercase();
+            let mut score = 0;
+            let octets = ip.octets();
+            match octets {
+                [192, 168, _, _] => score += 30,
+                [10, _, _, _] => score += 20,
+                [172, b, _, _] if (16..=31).contains(&b) => score += 15,
+                [100, b, _, _] if (64..=127).contains(&b) => score -= 20, // CGNAT / Tailscale
+                _ => {}
+            }
+            for virtual_mark in [
+                "docker", "br-", "veth", "virbr", "vmnet", "vbox", "tap", "tun", "lo", "veth",
+                "vethernet", "npcap", "loopback",
+            ] {
+                if lowered.contains(virtual_mark) {
+                    score -= 25;
+                    break;
+                }
+            }
+            if lowered.contains("wi-fi") || lowered.contains("wifi") || lowered.contains("wlan") {
+                score += 10;
+            }
+            if lowered.contains("ethernet") || lowered.contains("以太网") {
+                score += 8;
+            }
+            scored.push((score, name, IpAddr::V4(ip)));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.to_string().cmp(&b.2.to_string())));
+    scored
+        .into_iter()
+        .map(|(_, name, ip)| (name, ip))
+        .collect()
+}
+
 /// 手机扫码/访问用的地址：绑定局域网时用局域网 IP，仅本机时给 127.0.0.1。
 pub fn share_url(bind: &str, port: u16) -> String {
     if bind_is_loopback(bind) {
         return format!("http://127.0.0.1:{port}");
     }
-    match lan_ip() {
-        Some(IpAddr::V4(ip)) => format!("http://{ip}:{port}"),
-        _ => format!("http://<本机局域网IP>:{port}"),
+    match lan_addresses().into_iter().next() {
+        Some((_, ip)) => format!("http://{ip}:{port}"),
+        None => format!("http://<本机局域网IP>:{port}"),
     }
 }
 

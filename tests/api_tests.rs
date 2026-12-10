@@ -2042,6 +2042,35 @@ async fn request_with_cookie(
 }
 
 /// 托盘「重置访问密码」：清掉密码与会话，界面回到「设置密码」状态。
+/// /api/config：设置页「当前配置」用的信息。
+#[tokio::test]
+async fn config_endpoint_reports_paths_and_sources() {
+    let app = new_app();
+    let (status, value) = send(&app, "GET", "/api/config", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+
+    assert!(value["data_dir"].as_str().unwrap_or_default().len() > 0, "{value}");
+    assert!(
+        value["data_dir_source"].as_str().unwrap_or_default().len() > 0,
+        "来源说明不能为空: {value}"
+    );
+    assert!(
+        value["log_path"].as_str().unwrap_or_default().ends_with("server.log"),
+        "{value}"
+    );
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert!(value["bind"].as_str().unwrap_or_default().contains(':'));
+    assert!(value["lan_ips"].is_array(), "{value}");
+    assert!(value["platform"].as_str().unwrap_or_default().len() > 0);
+
+    // 指定一个不存在的网卡 IP：不应该 500，只是回落到默认地址
+    let (status, bytes, content_type, _) =
+        get_raw_with_headers(&app, "/api/qr.svg?ip=10.255.255.254").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.contains("image/svg+xml"));
+    assert!(String::from_utf8_lossy(&bytes).contains("<svg"));
+}
+
 /// 手机访问二维码：SVG 接口 + 扫码页面。
 #[tokio::test]
 async fn qr_svg_and_page_are_served() {

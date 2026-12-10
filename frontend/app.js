@@ -2712,7 +2712,7 @@ $('btn-settings').addEventListener('click', async () => {
     $('set-contacts-auto').checked = true;
   }
   openModal('modal-settings');
-  loadAuthState().then(loadQrSection);
+  loadAuthState().then(loadConfigSection);
 });
 
 $('set-load-images').addEventListener('change', (event) => {
@@ -2792,20 +2792,113 @@ async function loadAuthState() {
   }
 }
 
-function loadQrSection() {
-  const img = $('set-qr');
-  if (!img) return;
-  const auth = state.auth || {};
-  img.src = `/api/qr.svg?t=${Date.now()}`;
-  $('set-qr-url').textContent = auth.share_url || `http://127.0.0.1:8765`;
-  const hint = $('set-qr-hint');
-  if (auth.loopback) {
-    hint.textContent = '当前是「仅本机访问」，手机扫码打不开。右键点击系统托盘图标 → 「局域网可访问」后再扫。';
-  } else if (!auth.enabled) {
-    hint.textContent = '局域网可访问但还没有访问密码：手机扫码会直接进入，建议先设置密码。';
-  } else {
-    hint.textContent = '手机与电脑连同一个 Wi-Fi，扫码后输入访问密码即可。';
+function configRow(label, value, copyable) {
+  const tr = document.createElement('tr');
+  const th = document.createElement('th');
+  th.textContent = label;
+  const td = document.createElement('td');
+  const span = document.createElement('span');
+  span.textContent = value || '—';
+  td.appendChild(span);
+  if (copyable && value) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ghost config-copy';
+    btn.textContent = '复制';
+    btn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(value);
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = '复制'; }, 1200);
+      } catch (_) {
+        btn.textContent = '复制失败';
+      }
+    });
+    td.appendChild(btn);
   }
+  tr.appendChild(th);
+  tr.appendChild(td);
+  return tr;
+}
+
+async function loadConfigSection() {
+  const body = $('set-config-table') && $('set-config-table').querySelector('tbody');
+  if (!body) return;
+  let cfg;
+  try {
+    cfg = await api('/api/config');
+  } catch (_) {
+    return;
+  }
+
+  body.innerHTML = '';
+  body.appendChild(configRow('数据目录', `${cfg.data_dir}\n来源：${cfg.data_dir_source}`, cfg.data_dir));
+  if (cfg.data_dir_fallback) {
+    body.appendChild(configRow('回退原因', cfg.data_dir_fallback));
+  }
+  body.appendChild(configRow('程序位置', cfg.exe_path, cfg.exe_path));
+  body.appendChild(configRow(
+    '配置文件',
+    cfg.config_exists ? cfg.config_path : `${cfg.config_path}（不存在，使用默认值）`,
+    cfg.config_path,
+  ));
+  body.appendChild(configRow('日志', cfg.log_path, cfg.log_path));
+  body.appendChild(configRow(
+    '监听地址',
+    cfg.bind + (cfg.loopback ? '（仅本机）' : '（局域网可访问）') + (cfg.bind_from_env ? ' · 来自环境变量' : ''),
+  ));
+  body.appendChild(configRow('版本', `${cfg.version} · ${cfg.platform}`));
+
+  const note = $('set-config-note');
+  if (cfg.portable) {
+    note.textContent = '便携模式：数据就在程序目录下，整个安装目录可以直接拷走。';
+  } else if (cfg.data_dir_fallback) {
+    note.textContent = '安装目录不可写，数据放在用户目录；换机或备份时注意这里是实际位置。';
+  } else {
+    note.textContent = '数据目录的优先级：环境变量 → 配置文件 → 旧版 ./data → 用户目录旧库 → 安装目录 data → 平台默认目录。';
+  }
+
+  // 手机访问：列出所有局域网 IP，选一个再生成二维码
+  const hint = $('set-share-hint');
+  const list = $('set-ip-list');
+  const qrBtn = $('set-qr-open');
+  list.innerHTML = '';
+  qrBtn.hidden = true;
+
+  if (cfg.loopback) {
+    hint.textContent = '当前是「仅本机访问」，手机扫码也打不开。请右键系统托盘图标 →「局域网可访问」，设置好访问密码后再回来。';
+    return;
+  }
+  if (!cfg.lan_ips || cfg.lan_ips.length === 0) {
+    hint.textContent = '没有检测到局域网 IP：请确认电脑已连上 Wi-Fi / 网线。';
+    return;
+  }
+
+  hint.textContent = state.auth && state.auth.enabled
+    ? '选择手机要访问的网卡（多网卡时选和手机同一个网段的那个），点「显示二维码」后用手机扫。'
+    : '还没有设置访问密码：手机扫码会直接进入，建议先在「访问密码」里设置。多网卡时请选和手机同一网段的那个 IP。';
+
+  cfg.lan_ips.forEach((item, index) => {
+    const label = document.createElement('label');
+    label.className = 'ip-item';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'share-ip';
+    radio.value = item.ip;
+    radio.checked = index === 0;
+    const text = document.createElement('span');
+    text.textContent = `${item.ip}${item.name ? `（${item.name}）` : ''}`;
+    label.appendChild(radio);
+    label.appendChild(text);
+    list.appendChild(label);
+  });
+
+  const currentIp = () => {
+    const checked = document.querySelector('input[name="share-ip"]:checked');
+    return checked ? checked.value : cfg.lan_ips[0].ip;
+  };
+  qrBtn.hidden = false;
+  qrBtn.onclick = () => window.open(`/qr?ip=${encodeURIComponent(currentIp())}`, '_blank');
 }
 
 function openPasswordDialog() {
@@ -2904,7 +2997,7 @@ window.addEventListener('resize', () => {
 // ---------------------------------------------------------------- 启动
 
 $('lan-warning-set').addEventListener('click', () => openPasswordDialog());
-$('set-qr-open').addEventListener('click', () => window.open('/qr', '_blank'));
+
 
 loadAuthState();
 

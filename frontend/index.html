@@ -314,16 +314,17 @@
       </section>
 
       <section class="settings-section">
+        <h3>当前配置</h3>
+        <table id="set-config-table" class="config-table"><tbody></tbody></table>
+        <div id="set-config-note" class="hint-block"></div>
+      </section>
+
+      <section class="settings-section">
         <h3>手机访问</h3>
-        <div id="set-qr-wrap" class="settings-qr">
-          <img id="set-qr" alt="手机访问二维码" width="200" height="200">
-          <div class="settings-qr-side">
-            <div id="set-qr-url" class="hint-block">正在读取…</div>
-            <div id="set-qr-hint" class="hint-block"></div>
-            <div class="settings-actions">
-              <button id="set-qr-open" type="button">在新标签页打开</button>
-            </div>
-          </div>
+        <div id="set-share-hint" class="hint-block">正在读取…</div>
+        <div id="set-ip-list" class="ip-list"></div>
+        <div class="settings-actions">
+          <button id="set-qr-open" type="button" hidden>显示二维码</button>
         </div>
       </section>
 

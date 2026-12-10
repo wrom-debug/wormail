@@ -845,27 +845,52 @@ html[data-theme="rose"] {
 .hint-block + .hint-block { margin-top: 6px; }
 .modal .hint-block { margin-top: 10px; }
 
-/* 设置里的手机访问二维码 */
-.settings-qr {
+/* 设置 → 当前配置表格 */
+.config-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.config-table th,
+.config-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.config-table th {
+  width: 92px;
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.config-table td span {
+  font-family: ui-monospace, Consolas, monospace;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+.config-copy {
+  margin-left: 8px;
+  padding: 1px 8px;
+  font-size: 12px;
+}
+
+/* 设置 → 手机访问：网卡选择 */
+.ip-list {
   display: flex;
-  gap: 16px;
-  align-items: flex-start;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0;
 }
-.settings-qr img {
-  width: 200px;
-  height: 200px;
-  border-radius: 8px;
-  background: #fff;
-  padding: 6px;
-  border: 1px solid var(--border);
+.ip-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
 }
-.settings-qr-side { flex: 1; min-width: 200px; }
-.settings-qr .hint-block { margin-top: 0; margin-bottom: 8px; word-break: break-all; }
-@media (max-width: 900px) {
-  .settings-qr { flex-direction: column; align-items: center; }
-  .settings-qr-side { min-width: 0; width: 100%; }
-}
+.ip-item input { cursor: pointer; }
+.ip-item span { font-family: ui-monospace, Consolas, monospace; }
 
 /* 局域网可访问但未设密码：顶部常驻警告条 */
 .lan-warning {

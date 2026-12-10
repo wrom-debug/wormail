@@ -4,6 +4,8 @@
 //! 所有业务逻辑都在这里暴露。
 
 pub mod api;
+#[cfg(windows)]
+pub mod autostart;
 pub mod config;
 pub mod crypto;
 pub mod db;
@@ -39,6 +41,12 @@ pub struct AppState {
     pub config_path: PathBuf,
     /// 绑定地址是否来自环境变量（环境变量优先，写回配置下次启动不生效）
     pub bind_from_env: bool,
+    /// 数据目录来自哪一级配置（设置页展示用）
+    pub data_dir_source: config::DataDirSource,
+    /// 是否便携模式（数据在程序目录）
+    pub portable_data_dir: bool,
+    /// 没能放到安装目录时的原因
+    pub data_dir_fallback: Option<String>,
 }
 
 impl AppState {
@@ -54,12 +62,24 @@ impl AppState {
         let bind_from_env = std::env::var("WORMAIL_BIND")
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false);
-        Self::build(
+        let mut state = Self::build(
             &config.data_dir,
             &config.bind,
             config.config_path.clone(),
             bind_from_env,
-        )
+        )?;
+        Self::apply_config(&mut state, config);
+        Ok(state)
+    }
+
+    /// 把配置文件里的展示信息补进状态（`Arc` 内部字段，构造时才能改）。
+    fn apply_config(state: &mut Arc<Self>, config: &config::Config) -> () {
+        // SAFETY: 这里刚从 `build` 拿到唯一的 Arc，还没有克隆给别处，可以安全拿到 &mut
+        if let Some(inner) = Arc::get_mut(state) {
+            inner.data_dir_source = config.data_dir_source;
+            inner.portable_data_dir = config.portable_data_dir;
+            inner.data_dir_fallback = config.data_dir_fallback.clone();
+        }
     }
 
     /// 当前监听地址。
@@ -118,6 +138,9 @@ impl AppState {
             loopback: AtomicBool::new(config::bind_is_loopback(bind)),
             config_path,
             bind_from_env,
+            data_dir_source: config::DataDirSource::Platform,
+            portable_data_dir: false,
+            data_dir_fallback: None,
         }))
     }
 
