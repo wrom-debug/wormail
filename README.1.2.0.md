@@ -265,6 +265,7 @@ scripts/package.sh     # 打包成可直接运行的 tar.gz / zip / .app
 scripts/package-windows.ps1         # 本地 Windows 出安装包
 packaging/windows/wormail.iss       # Inno Setup 安装包脚本（简体中文）
 packaging/windows/wormail.ico       # 程序/快捷方式/安装包图标
+packaging/windows/wormail-preview.png  # 图标预览
 packaging/windows/ChineseSimplified.isl  # 安装向导中文
 scripts/gen_icon.py                 # 生成 .ico（无第三方依赖）
 packaging/common/                   # 安装包共用文案（如何运行 / config 示例）
