@@ -920,7 +920,7 @@ async fn send_and_sync_endpoints_validate_input() {
 }
 
 #[tokio::test]
-async fn clear_folder_messages_soft_deletes_subtree() {
+async fn clear_folder_messages_moves_subtree_to_trash() {
     let app = new_app();
     let account_id = create_account(&app, "clear@example.com").await;
     let inbox = inbox_id(&app, account_id).await;
@@ -999,6 +999,170 @@ async fn clear_folder_messages_soft_deletes_subtree() {
     )
     .await;
     assert_eq!(page["total"], 0, "彻底删除后废件箱应为空");
+
+    // 删除流程不应在库里留下任何 is_deleted=1 的残留
+    let conn = app.state.db.lock().unwrap();
+    let residue: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages WHERE is_deleted = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(residue, 0, "不应使用软删除");
+    let left: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0, "三封邮件应被彻底删除");
+}
+
+/// 老版本用 is_deleted=1 做软删除，升级后启动时应自动清掉。
+#[tokio::test]
+async fn startup_purges_legacy_soft_deleted_rows() {
+    let app = new_app();
+    let account_id = create_account(&app, "legacy@example.com").await;
+    let inbox = inbox_id(&app, account_id).await;
+    let files_dir = tempfile::tempdir().unwrap();
+    let p = write_eml(
+        files_dir.path(),
+        "a.eml",
+        &simple_eml("legacy", "正文", Some("legacy-1@example.com")),
+    );
+    let (_, task) = send(
+        &app,
+        "POST",
+        "/api/import/files",
+        Some(json!({
+            "account_id": account_id, "folder_id": inbox,
+            "paths": [p.display().to_string()]
+        })),
+    )
+    .await;
+    wait_task(&app, task["id"].as_str().unwrap()).await;
+
+    // 模拟老库：把邮件标记成软删除
+    {
+        let conn = app.state.db.lock().unwrap();
+        conn.execute("UPDATE messages SET is_deleted = 1", []).unwrap();
+    }
+
+    let dir = app.dir.path().to_path_buf();
+    drop(app);
+
+    // 重新打开（等价于升级后启动）
+    let state = wormail::AppState::new(&dir).expect("reopen");
+    let conn = state.db.lock().unwrap();
+    let residue: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages WHERE is_deleted = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(residue, 0, "启动时应清理历史软删除邮件");
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 0, "软删除的行应被真正删除");
+}
+
+/// 导出快照不应包含库里残留的软删除邮件。
+#[tokio::test]
+async fn snapshot_excludes_soft_deleted_residue() {
+    let app = new_app();
+    let account_id = create_account(&app, "purge-export@example.com").await;
+    let inbox = inbox_id(&app, account_id).await;
+    let files_dir = tempfile::tempdir().unwrap();
+    for (name, id) in [("a.eml", "a"), ("b.eml", "b")] {
+        let p = write_eml(
+            files_dir.path(),
+            name,
+            &simple_eml(id, "正文", Some(&format!("purge-{id}@example.com"))),
+        );
+        let (_, task) = send(
+            &app,
+            "POST",
+            "/api/import/files",
+            Some(json!({
+                "account_id": account_id, "folder_id": inbox,
+                "paths": [p.display().to_string()]
+            })),
+        )
+        .await;
+        wait_task(&app, task["id"].as_str().unwrap()).await;
+    }
+    // 模拟老库残留：把其中一封标成软删除
+    {
+        let conn = app.state.db.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET is_deleted = 1 WHERE id = (SELECT MIN(id) FROM messages)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let bytes = snapshot_bytes(&app).await;
+    let dump = tempfile::tempdir().unwrap();
+    let path = dump.path().join("backup.db");
+    std::fs::write(&path, &bytes).unwrap();
+    let conn = wormail::db::open_readonly(&path).unwrap();
+    let residue: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages WHERE is_deleted = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(residue, 0, "备份里不应有软删除残留");
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 1, "只应导出可见的 1 封邮件");
+}
+
+/// 恢复老备份时，备份里的软删除残留也不应被带进新库。
+#[tokio::test]
+async fn restore_purges_soft_deleted_residue_from_old_backup() {
+    let app1 = new_app();
+    let account_id = create_account(&app1, "old@example.com").await;
+    let inbox = inbox_id(&app1, account_id).await;
+    let files_dir = tempfile::tempdir().unwrap();
+    for (name, id) in [("a.eml", "a"), ("b.eml", "b")] {
+        let p = write_eml(
+            files_dir.path(),
+            name,
+            &simple_eml(id, "正文", Some(&format!("old-{id}@example.com"))),
+        );
+        let (_, task) = send(
+            &app1,
+            "POST",
+            "/api/import/files",
+            Some(json!({
+                "account_id": account_id, "folder_id": inbox,
+                "paths": [p.display().to_string()]
+            })),
+        )
+        .await;
+        wait_task(&app1, task["id"].as_str().unwrap()).await;
+    }
+    let bytes = snapshot_bytes(&app1).await;
+
+    // 把备份改成「老版本产物」：一封邮件带 is_deleted = 1
+    let dump = tempfile::tempdir().unwrap();
+    let path = dump.path().join("old-backup.db");
+    std::fs::write(&path, &bytes).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE messages SET is_deleted = 1 WHERE id = (SELECT MIN(id) FROM messages)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("VACUUM").unwrap();
+    }
+    let backup = std::fs::read(&path).unwrap();
+
+    let app2 = new_app();
+    let summary = inspect_backup(&app2, &backup).await;
+    apply_backup(&app2, summary["token"].as_str().unwrap()).await;
+
+    let conn = app2.state.db.lock().unwrap();
+    let residue: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages WHERE is_deleted = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(residue, 0, "恢复后不应保留软删除残留");
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 1, "只应保留备份中可见的邮件");
 }
 
 #[tokio::test]

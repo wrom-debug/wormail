@@ -18,3 +18,6 @@ node_modules
 .idea/
 *.swp
 .DS_Store
+
+# 打包产物
+/dist

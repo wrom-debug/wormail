@@ -2780,6 +2780,8 @@ async function loadAuthState() {
     return;
   }
   renderAuthSection();
+  const banner = $('lan-warning');
+  if (banner) banner.hidden = Boolean(state.auth.enabled) || Boolean(state.auth.loopback);
   if (!state.auth.enabled && !state.auth.loopback) {
     toast(
       `当前绑定 ${state.auth.bind}，局域网可访问但没有设置访问密码。\n请到「设置 → 访问密码」设置后再用手机访问。`,
@@ -2883,6 +2885,8 @@ window.addEventListener('resize', () => {
 });
 
 // ---------------------------------------------------------------- 启动
+
+$('lan-warning-set').addEventListener('click', () => openPasswordDialog());
 
 loadAuthState();
 

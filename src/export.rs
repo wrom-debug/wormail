@@ -41,7 +41,12 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 }
 
 /// 全量快照：VACUUM INTO（合并 WAL，生成可直接恢复的独立库文件）。
+/// 导出前先清掉历史软删除邮件，避免备份包里带着界面上已不可见的数据。
 pub fn export_full(conn: &Connection, out: &Path) -> Result<()> {
+    let purged = db::purge_soft_deleted(conn)?;
+    if purged > 0 {
+        tracing::info!("导出前清理了 {purged} 封历史软删除邮件");
+    }
     ensure_parent(out)?;
     remove_if_exists(out)?;
     conn.execute("VACUUM INTO ?1", [out.to_string_lossy().to_string()])

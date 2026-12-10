@@ -269,22 +269,6 @@ pub fn folder_subtree_ids(conn: &Connection, folder_id: i64) -> Result<Vec<i64>>
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// 软删除文件夹（含子文件夹）内所有邮件，返回条数。
-pub fn clear_folder_messages(conn: &Connection, folder_id: i64) -> Result<i64> {
-    let ids = folder_subtree_ids(conn, folder_id)?;
-    let tx = conn.unchecked_transaction()?;
-    let mut total = 0i64;
-    for id in ids {
-        total += tx.execute(
-            "UPDATE messages SET is_deleted = 1 WHERE folder_id = ?1 AND is_deleted = 0",
-            [id],
-        )? as i64;
-        recalc_folder_counts(&tx, id)?;
-    }
-    tx.commit()?;
-    Ok(total)
-}
-
 /// 把文件夹（含子文件夹）内所有邮件标记为已读，返回更新条数。
 pub fn mark_folder_read(conn: &Connection, folder_id: i64) -> Result<i64> {
     let ids = folder_subtree_ids(conn, folder_id)?;
@@ -596,16 +580,6 @@ pub fn move_message(conn: &Connection, id: i64, folder_id: i64) -> Result<bool> 
     recalc_folder_counts(conn, old_folder)?;
     recalc_folder_counts(conn, folder_id)?;
     Ok(true)
-}
-
-pub fn soft_delete(conn: &Connection, id: i64) -> Result<bool> {
-    let changed = conn.execute("UPDATE messages SET is_deleted = 1 WHERE id = ?1", [id])?;
-    if changed > 0 {
-        let folder_id: i64 =
-            conn.query_row("SELECT folder_id FROM messages WHERE id = ?1", [id], |r| r.get(0))?;
-        recalc_folder_counts(conn, folder_id)?;
-    }
-    Ok(changed > 0)
 }
 
 pub fn message_account(conn: &Connection, id: i64) -> Result<Option<(i64, i64)>> {

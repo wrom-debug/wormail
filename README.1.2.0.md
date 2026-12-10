@@ -28,6 +28,37 @@ WORMAIL_BIND=0.0.0.0:8765 ./target/debug/wormail
 
 首次请在本机打开 `http://127.0.0.1:8765` 设置访问密码，再用手机访问 `http://<局域网IP>:8765`。
 
+## 未发布改动（在 v1.2.0 之后，尚未升版本号）
+
+- **清理历史软删除残留**：`is_deleted = 1` 的老数据在界面上看不见但一直占着库和备份，现在会在以下时机自动 `DELETE` 掉：
+  - 启动/重开数据库时（升级老库自动生效）
+  - 全量导出 / 生成安全副本前（备份包里不再带残留）
+  - 恢复备份后（老备份里的残留不会被带回来）
+  - 同时移除已废弃的 `soft_delete()` / `clear_folder_messages()`，删除只有「移入废件箱」和「彻底删除」两条路
+  - 新增 `PRAGMA secure_delete = ON`：彻底删除时把旧内容清零，而不是只标成空闲页
+- **打包友好（不再依赖开发环境的环境变量）**：所有环境变量都有默认值，目标机器不设也能直接跑
+  - 数据目录改为「环境变量 → config.json → 旧版 `./data` → 平台默认目录」，不再假设当前工作目录可写（双击启动时 CWD 常常是 `System32` / `/`）
+  - 新增可选配置文件 `config.json`（平台配置目录），支持 `bind` / `data_dir` / `open_browser`
+  - 端口被占用时自动改用系统分配的端口，不再启动即失败
+  - 日志同时写 `<数据目录>/server.log`（>5MB 自动轮转），解决打包后没有控制台的问题
+  - 登录页的绑定地址改从 `AppState` 读取，不再重复读环境变量
+- **启动失败可见化**：
+  - 数据目录不可写时，日志退到系统临时目录 `wormail-server.log`（否则连日志都没有）
+  - 启动失败会弹**原生对话框**（Windows `MessageBoxW` / macOS `osascript` / Linux `zenity|kdialog|xmessage`），内容为原因 + 数据目录 + 日志路径 + 可尝试的修复方式；无图形环境时自动跳过（stderr 与日志仍然完整）
+  - Windows release 构建不再弹出黑窗口（`windows_subsystem = "windows"`），因此日志与弹窗是唯一的错误出口
+- **单实例**：数据目录里用 `wormail.lock` 加排他锁（Unix `flock` / Windows `LockFileEx`），进程崩溃自动释放
+  - 第二个实例发现锁被持有，就读取 `server.url` 把已有页面重新打开一次然后退出（退出码 0），不会争抢同一个数据库；与「端口降级」也能正确配合
+- **局域网未设密码的警示**：绑定非 loopback 且没设访问密码时，启动日志出一条明确 WARN，前端顶栏出现**常驻红色横幅**（带「立即设置密码」按钮），不再只有 12 秒就消失的提示
+- **打包脚本**：`scripts/package.sh`
+  - Linux → `dist/wormail-<ver>-linux-<arch>.tar.gz`（含二进制、README、`config.example.json`、`wormail.desktop`、如何运行说明）
+  - macOS → `.app` 包 + 便携版目录 zip；Windows → zip
+  - `--vendored-openssl`：把 OpenSSL 静态编进二进制（已验证 `ldd` 不再依赖 `libssl.so`），适合发给不确定发行版的目标机；Windows/macOS 本来就用系统 TLS（SChannel / Security.framework）
+- **Windows 安装包**（GitHub Actions + Inno Setup 6）
+  - `.github/workflows/windows-installer.yml`：windows-latest 构建 + 单元测试 + 打 `setup.exe`，支持 tag 触发与手动触发
+  - `packaging/windows/wormail.iss`：per-user 安装（免管理员）、开始菜单/桌面快捷方式、覆盖安装与卸载前终止运行实例、卸载时可选择删除全部本地数据（默认保留）
+  - `scripts/package-windows.ps1`：本地 Windows 一键出包
+  - 静态 CRT（`+crt-static`），目标机不需要 VC++ 运行库；共用文案抽到 `packaging/common/`
+
 ## v1.1.1 修复摘要（无新功能，仅修 bug 与逻辑）
 
 - **备份/恢复重做**：移除选择性导出与合并(merge)恢复，只保留「全量备份 / 整库替换」，消除同名文件夹误合并、悬空父文件夹、统计口径不一致等问题
@@ -214,10 +245,16 @@ src/
 │   ├── imap_sync.rs   # IMAP 同步（自研客户端）
 │   └── smtp_send.rs   # SMTP 发送
 ├── import.rs          # 导入流程
+├── instance.rs        # 单实例文件锁 / server.url
 └── export.rs          # 导出 / 备份 / 恢复 / 预览
 frontend/              # index.html / style.css / app.js
 tests/api_tests.rs     # 端到端测试
 scripts/gen_fixtures.py# 生成样例 .eml
+scripts/package.sh     # 打包成可直接运行的 tar.gz / zip / .app
+scripts/package-windows.ps1         # 本地 Windows 出安装包
+packaging/windows/wormail.iss       # Inno Setup 安装包脚本
+packaging/common/                   # 安装包共用文案（如何运行 / config 示例）
+.github/workflows/                  # CI：Windows 安装包 + 单元测试
 Dockerfile / compose.yaml / dev.sh  # 开发环境
 ```
 
@@ -237,10 +274,62 @@ Dockerfile / compose.yaml / dev.sh  # 开发环境
 ```
 
 - 访问地址：<http://127.0.0.1:8765>
-- 环境变量：
-  - `WORMAIL_BIND`（默认 `127.0.0.1:8765`）
-  - `WORMAIL_DATA`（默认 `data`）
+- 环境变量（优先级最高，没设也有默认值，不影响打包后直接运行）：
+  - `WORMAIL_BIND`（默认 `127.0.0.1:8765`）：首选端口被占用时自动改用系统分配的端口
+  - `WORMAIL_DATA`（未设置时见下方「数据目录」）
   - `WORMAIL_OPEN_BROWSER=0` 可关闭自动开浏览器
+  - `WORMAIL_COOKIE_SECURE=1`：反向代理 HTTPS 场景给 Cookie 加 `Secure`
+  - `RUST_LOG`：日志级别（默认 `wormail=info,tower_http=info`）
+- 配置文件（可选）：`<平台配置目录>/config.json`
+  - Linux `~/.config/wormail/config.json`（或 `$XDG_CONFIG_HOME/wormail/config.json`）
+  - macOS `~/Library/Application Support/wormail/config.json`
+  - Windows `%APPDATA%\wormail\config.json`
+  - 内容示例：`{ "bind": "127.0.0.1:8765", "data_dir": "/path/to/data", "open_browser": true }`
+- 数据目录（决定数据库、`crypto.key`、`server.log` 的位置）依次尝试：
+  1. 环境变量 `WORMAIL_DATA`
+  2. 配置文件里的 `data_dir`（相对路径按配置文件所在目录解析）
+  3. 旧版工作目录下的 `./data`（存在就继续用，保证升级不丢数据）
+  4. 平台默认目录：Linux `~/.local/share/wormail`、macOS `~/Library/Application Support/wormail`、Windows `%LOCALAPPDATA%\wormail`
+- 日志：同时写 stdout 与 `<数据目录>/server.log`（超过 5MB 自动留一份 `.log.1`；数据目录不可写时退到系统临时目录的 `wormail-server.log`）
+- 单实例：同一个数据目录同时只能跑一个进程；再次双击/启动只会把已有页面重新打开
+
+打包（目标机不需要 Rust，也不需要设置环境变量）：
+
+```bash
+./scripts/package.sh                    # 产物在 dist/
+./scripts/package.sh --vendored-openssl # Linux：OpenSSL 静态链接，免装 libssl
+```
+
+### Windows 安装包（GitHub Actions）
+
+用 GitHub 的 Windows 机器构建，不需要本地 Windows：
+
+1. 仓库推到 GitHub（当前仓库没有 remote）
+2. 触发：推一个 `v*` 开头的 tag，或在 Actions 页面手动 **Run workflow**
+3. 产物（artifact `wormail-windows-installer`）：
+   - `wormail-<版本>-windows-x64-setup.exe` —— 安装包
+   - `wormail-<版本>-windows-x64-portable.zip` —— 便携版
+
+安装包行为（`packaging/windows/wormail.iss`）：
+
+- 装到 `%LOCALAPPDATA%\Programs\wormail`，**不需要管理员权限、不弹 UAC**
+- 开始菜单快捷方式；桌面快捷方式为可选项
+- 覆盖安装 / 卸载前自动 `taskkill` 掉正在运行的实例（否则 exe 被占用）
+- 卸载时弹窗询问「是否同时删除全部本地数据」，**默认否**（避免误删邮件）：选「是」则删除
+  `%LOCALAPPDATA%\wormail`（邮件/账户/密钥/日志）与 `%APPDATA%\wormail`（config.json）；
+  在 `config.json` 里自定义过 `data_dir` 的目录无法自动识别，需手动删除
+- `RUSTFLAGS=-C target-feature=+crt-static`：VC++ 运行时静态链接，目标机不用装 VC++ 运行库
+- 仅支持 Windows 10/11 x64（Rust 1.98 不再支持 Win7/8）
+
+本地构建（有 Windows 电脑时）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+```
+
+需要 Rust(MSVC) + [Inno Setup 6](https://jrsoftware.org/isdl.php)。
+
+已知限制：安装向导界面为英文（Inno Setup 官方不带简体中文翻译）；exe 未做代码签名，首次运行会出 SmartScreen「Windows 已保护你的电脑」，需点「更多信息 → 仍要运行」。
 
 ---
 
@@ -250,7 +339,7 @@ Dockerfile / compose.yaml / dev.sh  # 开发环境
 ./dev.sh run cargo test
 ```
 
-当前：**40 个测试全部通过**（15 个单元 + 25 个集成），覆盖：
+当前：**47 个测试全部通过**（19 个单元 + 28 个集成），覆盖：
 
 - 密码加解密、hex、SHA-256 兜底
 - .eml 解析：GBK 中文、HTML、附件、无 Message-ID、Received 时间兜底、损坏输入
@@ -268,20 +357,23 @@ Dockerfile / compose.yaml / dev.sh  # 开发环境
 - POP3 UIDL 解析
 - 通讯录：CRUD、大小写不敏感去重、从邮箱猜名字、自动补全排序、导入自动收集、自己地址不入库、关闭开关后不再收集、可信显示名覆盖猜名、不覆盖用户改名、历史补收
 - 通讯录分组：创建/重命名/删除、重名拒绝、分组计数、联系人移入/移出、删除分组保留联系人、外键校验
+- 软删除清理：启动时清除老库残留、导出快照不含残留、恢复老备份后不残留、删除流程不产生软删除
+- 打包友好配置：监听地址 loopback 判断、平台目录可用性
+- 单实例：同一数据目录第二次获取锁被拒、`server.url` 读写与非法内容忽略
 
 ---
 
 ## 六、已知问题（v1.2.0）
 
-1. 备份只支持**整库导出 / 整库替换**：不再支持选择性导出与合并恢复；部分归档请用「文件夹右键 → 导出为压缩包」
-2. 恢复是破坏性操作，依赖安全副本兜底；安全副本只保留 1 份（最近一次替换前）
-3. IMAP 首次全量同步较慢（约 1 封/秒，取决于服务器），尚未做多连接并行
-4. IMAP 状态回写未实现：本地标已读/星标不会同步回服务器
-5. 历史软删除数据（`is_deleted = 1`）仍残留在库中，界面上不可见
+1. 备份只支持**整库导出 / 整库替换**：不再支持选择性导出与合并恢复；部分归档请用「文件夹右键 → 导出为压缩包」[已完成]
+2. 恢复是破坏性操作，依赖安全副本兜底；安全副本只保留 1 份（最近一次替换前）[已完成]
+3. IMAP 首次全量同步较慢（约 1 封/秒，取决于服务器），尚未做多连接并行 
+4. IMAP 状态回写未实现：本地标已读/星标不会同步回服务器 [不打算做]
+5. 历史软删除数据（`is_deleted = 1`）仍残留在库中，界面上不可见 [已完成：启动、导出、恢复时自动彻底清除]
 6. POP3 采用「全量 UIDL 对比 + 本地去重」，首次收取大邮箱耗时较长
-7. 通讯录为全局单本（分组是全局的），暂不支持按账户隔离；自动收集只在入库时触发，关闭期间错过的地址需手动「从历史邮件补收」
+7. 通讯录为全局单本（分组是全局的），暂不支持按账户隔离；自动收集只在入库时触发，关闭期间错过的地址需手动「从历史邮件补收」 [已完成]
 8. HTTPS 尚未内置：局域网/VPN 下走 HTTP；需要 HTTPS 时请置于反向代理后，并设置 `WORMAIL_COOKIE_SECURE=1`
-9. 邮件正文中的**相对路径图片**（如 `src="/x.png"`）仍无法显示，属邮件本身问题
+9. 邮件正文中的**相对路径图片**（如 `src="/x.png"`）仍无法显示，属邮件本身问题 [已完成]
 
 ---
 
@@ -290,8 +382,8 @@ Dockerfile / compose.yaml / dev.sh  # 开发环境
 1. **邮件标签**：自定义标签、多标签归档、按标签筛选
 2. IMAP 状态回写（`UID STORE \Seen / \Flagged`）与多连接并行同步
 3. 邮件规则 / 过滤器（自动归档、标记）
-4. 通讯录 vCard 导入导出
-5. 备份加密口令（导出时设密码，带钥匙加密备份）
+4. 通讯录 vCard 导入导出 【暂无计划做】
+5. 备份加密口令（导出时设密码，带钥匙加密备份）【不计划做】
 
 ---
 

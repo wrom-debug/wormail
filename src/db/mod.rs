@@ -19,12 +19,29 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 5000;
+         PRAGMA secure_delete = ON;",
     )?;
     conn.execute_batch(SCHEMA)?;
     migrate(&conn)?;
+    // 老版本用 is_deleted=1 做软删除，界面上看不见但数据仍在库里；启动时清掉
+    let purged = purge_soft_deleted(&conn)?;
+    if purged > 0 {
+        tracing::info!("已清理 {purged} 封历史软删除邮件");
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     queries::ensure_default_folders(&conn)?;
     Ok(conn)
+}
+
+/// 彻底删除所有被标记为 `is_deleted = 1` 的历史软删除邮件。
+///
+/// 附件元数据通过外键 `ON DELETE CASCADE` 一起删除；正文与附件内容都存在
+/// `messages.raw_content` 里，所以删掉行就不会残留文件。
+/// 返回清除的邮件条数。
+pub fn purge_soft_deleted(conn: &Connection) -> Result<usize> {
+    let removed = conn.execute("DELETE FROM messages WHERE is_deleted = 1", [])?;
+    Ok(removed)
 }
 
 /// 轻量迁移：为老库补上 folders.parent_id、contacts.group_id。

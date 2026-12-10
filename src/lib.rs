@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod db;
 pub mod export;
 pub mod import;
+pub mod instance;
 pub mod mail;
 pub mod models;
 
@@ -27,10 +28,18 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub crypto: crypto::Crypto,
     pub tasks: Mutex<HashMap<String, TaskStatus>>,
+    /// 实际监听地址（登录页文案与局域网提示用）
+    pub bind: String,
+    /// 监听地址是否只对本机开放
+    pub loopback: bool,
 }
 
 impl AppState {
     pub fn new(data_dir: impl AsRef<Path>) -> Result<Arc<Self>> {
+        Self::with_bind(data_dir, config::DEFAULT_BIND)
+    }
+
+    pub fn with_bind(data_dir: impl AsRef<Path>, bind: &str) -> Result<Arc<Self>> {
         let data_dir = data_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("无法创建数据目录 {}", data_dir.display()))?;
@@ -60,6 +69,8 @@ impl AppState {
             data_dir,
             crypto,
             tasks: Mutex::new(HashMap::new()),
+            bind: bind.to_string(),
+            loopback: config::bind_is_loopback(bind),
         }))
     }
 

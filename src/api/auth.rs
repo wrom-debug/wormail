@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::db::queries;
+use crate::AppState;
 
 use super::error::{ApiError, ApiResult};
 use super::tasks::SharedState;
@@ -53,14 +54,8 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn bind_info() -> (String, bool) {
-    let bind = std::env::var("WORMAIL_BIND").unwrap_or_else(|_| "127.0.0.1:8765".to_string());
-    let host = bind
-        .rsplit_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(bind.as_str());
-    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
-    (bind, loopback)
+fn bind_info(state: &AppState) -> (String, bool) {
+    (state.bind.clone(), state.loopback)
 }
 
 fn cookie_secure() -> bool {
@@ -183,7 +178,7 @@ pub async fn login_page() -> Response {
 
 /// 公开接口：登录页用它判断"是否启用了密码 / 当前是否已登录 / 绑定地址"。
 pub async fn state(State(state): State<SharedState>, headers: HeaderMap) -> ApiResult<Response> {
-    let (bind, loopback) = bind_info();
+    let (bind, loopback) = bind_info(&state);
     let (enabled, authenticated) = {
         let conn = state.db.lock().unwrap();
         let enabled = password_hash(&conn)?.is_some();

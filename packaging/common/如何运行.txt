@@ -1,0 +1,46 @@
+wormail 使用说明
+================
+
+1. 运行
+   安装版：开始菜单 → wormail（或桌面快捷方式）
+   便携版：直接双击 wormail.exe
+
+   启动后会自动打开浏览器；没有自动打开就手动访问：
+       http://127.0.0.1:8765
+
+   wormail 没有主窗口，任务栏里不会出现图标，界面就是浏览器里的页面。
+   同一时间只能运行一个实例，重复双击只会把已有页面再打开一次。
+
+2. 数据目录（数据库、密钥、日志都在这里）
+   Windows   %LOCALAPPDATA%\wormail
+   macOS     ~/Library/Application Support/wormail
+   Linux     ~/.local/share/wormail
+
+   卸载时会询问「是否同时删除全部本地数据」（默认否）：
+     选「否」→ 保留数据，重新安装后继续使用
+     选「是」→ 删除上面整个数据目录，以及配置文件目录
+               （Windows 下还有 %APPDATA%\wormail）
+   注意：如果你在 config.json 里自定义过 data_dir，那个目录卸载时不会被
+   自动识别，需要手动删除。
+   换电脑迁移：连同 crypto.key 一起拷贝，否则已保存的邮箱密码需要重新填写。
+
+3. 改配置（可选）
+   把 config.example.json 改名为 config.json，放到：
+       Windows   %APPDATA%\wormail\config.json
+       macOS     ~/Library/Application Support/wormail/config.json
+       Linux     ~/.config/wormail/config.json
+
+   支持的字段：
+       bind          监听地址，默认 "127.0.0.1:8765"
+       data_dir      数据目录，默认见上面第 2 条
+       open_browser  启动后是否自动打开浏览器，默认 true
+
+4. 局域网 / 手机访问
+   把 bind 改成 "0.0.0.0:8765"，先在本机用 http://127.0.0.1:8765 设好访问密码，
+   再用手机访问 http://<电脑局域网IP>:8765
+
+   Windows 首次绑定 0.0.0.0 会弹防火墙授权，请允许「专用网络」。
+
+5. 出问题
+   看日志：<数据目录>\server.log（数据目录不可写时在系统临时目录的
+   wormail-server.log）。启动失败会弹窗提示原因，弹窗里也写了日志路径。

@@ -1,0 +1,104 @@
+﻿; wormail Windows 安装包 —— Inno Setup 6 脚本
+; 由 .github/workflows/windows-installer.yml 调用：
+;   ISCC.exe /DAppVersion=1.2.0 /DStageDir=<绝对路径> /DOutputDir=<绝对路径> packaging\windows\wormail.iss
+; 也可以在有 Inno Setup 的 Windows 上直接编译本文件（缺省参数见下）。
+
+#ifndef AppVersion
+  #define AppVersion "1.2.0"
+#endif
+#ifndef StageDir
+  #define StageDir "..\..\dist\stage"
+#endif
+#ifndef OutputDir
+  #define OutputDir "..\..\dist"
+#endif
+
+#define AppName "wormail"
+#define AppExeName "wormail.exe"
+#define AppPublisher "wormail"
+; 固定 GUID：保证升级安装能覆盖旧版本，而不是装出两份
+#define AppId "{{6F2B1C9E-3A7D-4C58-9E21-8B4D5A0F7C31}"
+
+[Setup]
+AppId={#AppId}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher={#AppPublisher}
+; 装到当前用户目录：不需要管理员权限、不弹 UAC
+DefaultDirName={localappdata}\Programs\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+; Rust 1.98 起只支持 Windows 10/11
+MinVersion=10.0
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
+OutputDir={#OutputDir}
+OutputBaseFilename=wormail-{#AppVersion}-windows-x64-setup
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+SetupLogging=yes
+AllowNoIcons=yes
+UninstallDisplayName={#AppName} {#AppVersion}
+UninstallDisplayIcon={app}\{#AppExeName}
+
+[Tasks]
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
+
+[Files]
+Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#AppExeName}"; Description: "立即启动 {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+; 卸载前先结束正在运行的实例，否则 exe 被占用删不掉
+Filename: "taskkill.exe"; Parameters: "/IM {#AppExeName} /F"; Flags: runhidden; RunOnceId: "KillWormail"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  { 覆盖安装时同样要先结束正在运行的实例 }
+  Exec('taskkill.exe', '/IM wormail.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir, ConfigDir: String;
+begin
+  if CurUninstallStep <> usPostUninstall then
+    Exit;
+
+  DataDir := ExpandConstant('{localappdata}\wormail');
+  ConfigDir := ExpandConstant('{appdata}\wormail');
+
+  if (not DirExists(DataDir)) and (not DirExists(ConfigDir)) then
+    Exit;
+
+  { 默认按钮是「否」：卸载默认保留数据，避免误删邮件 }
+  if MsgBox(
+       '是否同时删除 wormail 的全部本地数据？' + #13#10#13#10 +
+       '将删除：邮件、账户与已保存的密码、通讯录、设置、日志。' + #13#10 +
+       '位置：' + DataDir + #13#10#13#10 +
+       '选择「否」会保留数据，重新安装后可以继续使用。' + #13#10 +
+       '（如果你曾修改 config.json 里的 data_dir，那个自定义目录需要手动删除。）',
+       mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    Exit;
+
+  DelTree(DataDir, True, True, True);
+  DelTree(ConfigDir, True, True, True);
+
+  if DirExists(DataDir) then
+    MsgBox(
+      '数据目录未能完全删除（可能仍被其他程序占用）：' + #13#10 + DataDir,
+      mbError, MB_OK);
+end;
