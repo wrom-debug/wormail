@@ -1194,6 +1194,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1951,7 +1957,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wormail"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1966,6 +1972,7 @@ dependencies = [
  "mime_guess",
  "native-tls",
  "open",
+ "qrcode",
  "rusqlite",
  "rust-embed",
  "serde",

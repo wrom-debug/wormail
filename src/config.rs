@@ -7,6 +7,7 @@
 //! 如果安装目录不可写（例如装在 `C:\Program Files` 且不是管理员运行），
 //! 自动退到 `%LOCALAPPDATA%\wormail`，并在日志里说明原因。
 
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -159,6 +160,24 @@ pub fn save_bind(config_path: &Path, bind: &str) -> anyhow::Result<()> {
     }
     std::fs::write(config_path, serde_json::to_vec_pretty(&value)?)?;
     Ok(())
+}
+
+/// 本机局域网 IPv4（UDP connect 只查路由表，不产生实际流量）。
+pub fn lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
+
+/// 手机扫码/访问用的地址：绑定局域网时用局域网 IP，仅本机时给 127.0.0.1。
+pub fn share_url(bind: &str, port: u16) -> String {
+    if bind_is_loopback(bind) {
+        return format!("http://127.0.0.1:{port}");
+    }
+    match lan_ip() {
+        Some(IpAddr::V4(ip)) => format!("http://{ip}:{port}"),
+        _ => format!("http://<本机局域网IP>:{port}"),
+    }
 }
 
 /// 数据目录里的日志文件。

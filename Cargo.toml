@@ -1,6 +1,6 @@
 [package]
 name = "wormail"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,7 @@ getrandom = "0.3"
 mail-parser = { version = "1.0", features = ["full_encoding"] }
 mime_guess = "2.0.5"
 open = "5.4.5"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }

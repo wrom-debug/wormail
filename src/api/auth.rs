@@ -202,6 +202,11 @@ pub async fn login_page() -> Response {
 /// 公开接口：登录页用它判断"是否启用了密码 / 当前是否已登录 / 绑定地址"。
 pub async fn state(State(state): State<SharedState>, headers: HeaderMap) -> ApiResult<Response> {
     let (bind, loopback) = bind_info(&state);
+    let port = bind
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(8765);
+    let share_url = crate::config::share_url(&bind, port);
     let (enabled, authenticated) = {
         let conn = state.db.lock().unwrap();
         let enabled = password_hash(&conn)?.is_some();
@@ -218,6 +223,7 @@ pub async fn state(State(state): State<SharedState>, headers: HeaderMap) -> ApiR
             "authenticated": authenticated,
             "bind": bind,
             "loopback": loopback,
+            "share_url": share_url,
             "cookie_secure": cookie_secure(),
         })),
     )

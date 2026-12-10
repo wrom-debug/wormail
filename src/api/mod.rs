@@ -5,6 +5,7 @@ pub mod error;
 pub mod folders;
 pub mod import_export;
 pub mod messages;
+pub mod qr;
 pub mod settings;
 pub mod static_assets;
 pub mod tasks;
@@ -70,6 +71,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/tasks/{id}", get(import_export::task_status))
         // 设置
         .route("/api/settings", get(settings::get_all).put(settings::put_all))
+        // 手机访问二维码
+        .route("/api/qr.svg", get(qr::svg))
+        .route("/qr", get(qr::page))
         // 通讯录
         .route("/api/contacts", get(contacts::list).post(contacts::create))
         .route("/api/contacts/suggest", get(contacts::suggest))

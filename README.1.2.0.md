@@ -1,4 +1,4 @@
-# wormail v1.2.1
+# wormail v1.2.2
 
 本地优先的多账户邮件客户端：Rust 后端 + 浏览器前端，单个可执行文件，数据全部存在本地 SQLite。
 
@@ -28,17 +28,29 @@ WORMAIL_BIND=0.0.0.0:8765 ./target/debug/wormail
 
 首次请在本机打开 `http://127.0.0.1:8765` 设置访问密码，再用手机访问 `http://<局域网IP>:8765`。
 
+## v1.2.2 更新摘要
+
+- **手机访问二维码**：托盘右键「显示局域网二维码…」，或访问 `/qr`；界面「设置 → 手机访问」里也有同一个二维码 + 当前访问地址
+  - 二维码里编码的是 `http://<局域网IP>:端口`（用 UDP connect 查路由表取本机 IP，不发实际流量）
+  - 仅本机访问时页面会提示先切到「局域网可访问」；托盘点击时会先问要不要切换
+  - `/api/auth/state` 增加 `share_url` 字段，前端据此展示地址
+- **卸载选项改成勾选框**（不再弹窗）：卸载进度窗口上有「卸载后同时删除本地数据（邮件、账户、密码、日志）」，默认不勾；勾选后才删 `<安装目录>\data`、`%LOCALAPPDATA%\wormail`、`%APPDATA%\wormail`
+  - 只有删除失败时才弹提示；静默卸载（`/SILENT`）不会勾选，即保留数据
+- **修复**卸载时报 `内部错误：Unknown constant "appdata"`：Inno 里正确的常量是 `{userappdata}`（`%APPDATA%`）
+- 测试 50 个（20 单元 + 30 集成）
+
 ## v1.2.1 更新摘要
 
 - **Windows 托盘**：右下角托盘图标常驻，左键双击打开界面，右键菜单
   - 打开 wormail / **仅本机访问（127.0.0.1）** / **局域网可访问（0.0.0.0）**（打勾显示当前状态，切换后立即重绑监听器，不需要重启）
+  - **显示局域网二维码…**：打开扫码页面，手机扫一下就能访问（仅本机模式会先提示切换）
   - **重置访问密码…**：清空密码与所有会话（含失败锁定计数），确认框在「局域网可访问」时会额外警告
   - 退出：真正关闭程序（关浏览器不会退出，定时收信仍在跑）
   - 切换绑定会写回 `config.json`；若绑定来自环境变量 `WORMAIL_BIND`，会提示「本次有效，下次以环境变量为准」
 - **数据放在安装目录**：默认 `<安装目录>\data`，整个安装目录可以直接拷走/U 盘携带
   - 安装目录不可写时（如装在 `C:\Program Files` 且非管理员）自动退到 `%LOCALAPPDATA%\wormail`，日志写明原因
   - 从 1.2.0 升级：用户目录里已有旧库就继续用，不会另起空库
-  - 卸载时「删除全部本地数据」会同时处理 `<安装目录>\data`、`%LOCALAPPDATA%\wormail`、`%APPDATA%\wormail`
+  - 卸载窗口里的勾选项「卸载后同时删除本地数据」会处理 `<安装目录>\data`、`%LOCALAPPDATA%\wormail`、`%APPDATA%\wormail`（默认不勾）
 - **安装包中文化 + 图标**：安装向导改为简体中文（内置 `ChineseSimplified.isl`）；新增信封图标，同时用于 exe、开始菜单/桌面快捷方式、安装包本身和托盘
 - **清理历史软删除残留**：`is_deleted = 1` 的老数据在界面上看不见但一直占着库和备份，现在会在以下时机自动 `DELETE` 掉：
   - 启动/重开数据库时（升级老库自动生效）
@@ -334,8 +346,8 @@ Dockerfile / compose.yaml / dev.sh  # 开发环境
 - 安装向导为**简体中文**，含程序图标
 - 开始菜单快捷方式；桌面快捷方式为可选项
 - 覆盖安装 / 卸载前自动 `taskkill` 掉正在运行的实例（否则 exe 被占用）
-- 卸载时弹窗询问「是否同时删除全部本地数据」，**默认否**（避免误删邮件）：选「是」则删除
-  `%LOCALAPPDATA%\wormail`（邮件/账户/密钥/日志）与 `%APPDATA%\wormail`（config.json）；
+- 卸载窗口上有勾选项「卸载后同时删除本地数据」，**默认不勾**（避免误删邮件）：勾上才会删除
+  `<安装目录>\data`、`%LOCALAPPDATA%\wormail`、`%APPDATA%\wormail`（config.json）；
   在 `config.json` 里自定义过 `data_dir` 的目录无法自动识别，需手动删除
 - `RUSTFLAGS=-C target-feature=+crt-static`：VC++ 运行时静态链接，目标机不用装 VC++ 运行库
 - 仅支持 Windows 10/11 x64（Rust 1.98 不再支持 Win7/8）
@@ -358,7 +370,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ./dev.sh run cargo test
 ```
 
-当前：**49 个测试全部通过**（20 个单元 + 29 个集成），覆盖：
+当前：**50 个测试全部通过**（20 个单元 + 30 个集成），覆盖：
 
 - 密码加解密、hex、SHA-256 兜底
 - .eml 解析：GBK 中文、HTML、附件、无 Message-ID、Received 时间兜底、损坏输入
@@ -380,6 +392,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 - 打包友好配置：监听地址 loopback 判断、平台目录可用性
 - 单实例：同一数据目录第二次获取锁被拒、`server.url` 读写与非法内容忽略
 - 托盘「重置访问密码」：清空密码与会话、可重新设置密码；`config.json` 写回 bind 时保留其它字段
+- 手机访问二维码：SVG 接口与 `/qr` 页面、`share_url` 字段
 
 ---
 
@@ -407,4 +420,4 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 ---
 
-*文档版本：v1.2.1*
+*文档版本：v1.2.2*

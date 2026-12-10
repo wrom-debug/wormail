@@ -14,13 +14,13 @@
 //! （重绑监听器、清密码）通过 `Request` 发给主循环，再同步等一个回执。
 
 use std::ffi::c_void;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::api::auth;
+use crate::config;
 use crate::AppState;
 
 type Hwnd = *mut c_void;
@@ -67,6 +67,7 @@ const ID_OPEN: usize = 1001;
 const ID_BIND_LOCAL: usize = 1010;
 const ID_BIND_LAN: usize = 1011;
 const ID_RESET_PASSWORD: usize = 1020;
+const ID_SHOW_QR: usize = 1030;
 const ID_QUIT: usize = 1100;
 
 /// 托盘需要主进程做的事。
@@ -341,16 +342,44 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, message: u32, wparam: usize, lpar
     }
 }
 
-fn open_ui() {
-    let Some(context) = CONTEXT.get() else { return };
-    let url = context
-        .url
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
-    if let Err(err) = open::that(&url) {
+fn base_url() -> String {
+    CONTEXT
+        .get()
+        .and_then(|context| context.url.lock().ok().map(|guard| guard.clone()))
+        .unwrap_or_else(|| "http://127.0.0.1:8765".to_string())
+}
+
+fn open_url(url: &str) {
+    if let Err(err) = open::that(url) {
         tracing::warn!("打开浏览器失败（{err}）：{url}");
     }
+}
+
+fn open_ui() {
+    open_url(&base_url());
+}
+
+/// 托盘里的「显示局域网二维码」：打开内置的扫码页面。
+fn show_qr_page(hwnd: Hwnd) {
+    let Some(context) = CONTEXT.get() else { return };
+    if context.state.is_loopback() {
+        // 仅本机时二维码没意义，先提示一下（页面里也有说明）
+        let answer = unsafe {
+            message_box(
+                hwnd,
+                "当前是「仅本机访问」，手机扫码打不开。\n\n先切换到「局域网可访问」吗？\n\
+                 （切换后如果没有设置访问密码，会再提示一次风险）",
+                "wormail · 手机访问",
+                MB_OKCANCEL | MB_ICONINFORMATION,
+            )
+        };
+        if answer != IDOK {
+            open_url(&format!("{}/qr", base_url()));
+            return;
+        }
+        switch_bind(hwnd, context, false);
+    }
+    open_url(&format!("{}/qr", base_url()));
 }
 
 unsafe fn show_menu(hwnd: Hwnd) {
@@ -367,6 +396,7 @@ unsafe fn show_menu(hwnd: Hwnd) {
     let open_item = wide("打开 wormail");
     let local_item = wide("仅本机访问（127.0.0.1）");
     let lan_item = wide("局域网可访问（0.0.0.0）");
+    let qr_item = wide("显示局域网二维码…");
     let reset_item = wide("重置访问密码…");
     let quit_item = wide("退出");
 
@@ -386,6 +416,7 @@ unsafe fn show_menu(hwnd: Hwnd) {
             lan_item.as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_SHOW_QR, qr_item.as_ptr());
         AppendMenuW(
             menu,
             MF_STRING | if has_password { 0 } else { MF_GRAYED },
@@ -415,6 +446,7 @@ unsafe fn show_menu(hwnd: Hwnd) {
             ID_OPEN => open_ui(),
             ID_BIND_LOCAL => switch_bind(hwnd, context, true),
             ID_BIND_LAN => switch_bind(hwnd, context, false),
+            ID_SHOW_QR => show_qr_page(hwnd),
             ID_RESET_PASSWORD => reset_password(hwnd, context),
             ID_QUIT => request_quit(hwnd, context),
             _ => {}
@@ -460,7 +492,7 @@ fn switch_bind(hwnd: Hwnd, context: &Arc<Context>, local: bool) {
         Ok(url) => {
             let mut text = format!("已切换访问范围。\n\n当前地址：{url}");
             if !local {
-                if let Some(ip) = lan_ip() {
+                if let Some(ip) = config::lan_ip() {
                     text.push_str(&format!("\n手机/平板访问：http://{ip}:{port}"));
                 }
                 if !auth::password_is_set(&context.state) {
@@ -580,13 +612,6 @@ unsafe fn request_quit(hwnd: Hwnd, context: &Arc<Context>) {
         Shell_NotifyIconW(NIM_DELETE, &data);
         PostQuitMessage(0);
     }
-}
-
-/// 取本机局域网 IPv4（不产生实际流量）。
-fn lan_ip() -> Option<IpAddr> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
-    socket.local_addr().ok().map(|addr| addr.ip())
 }
 
 unsafe fn message_box(hwnd: Hwnd, text: &str, title: &str, flags: u32) -> i32 {

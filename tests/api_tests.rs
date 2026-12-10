@@ -2042,6 +2042,32 @@ async fn request_with_cookie(
 }
 
 /// 托盘「重置访问密码」：清掉密码与会话，界面回到「设置密码」状态。
+/// 手机访问二维码：SVG 接口 + 扫码页面。
+#[tokio::test]
+async fn qr_svg_and_page_are_served() {
+    let app = new_app();
+
+    let (status, bytes, content_type, _) = get_raw_with_headers(&app, "/api/qr.svg").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.contains("image/svg+xml"), "content-type: {content_type}");
+    let svg = String::from_utf8_lossy(&bytes);
+    assert!(svg.contains("<svg"), "应返回 SVG: {}", &svg[..svg.len().min(80)]);
+
+    let (status, bytes, content_type, _) = get_raw_with_headers(&app, "/qr").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.contains("text/html"), "content-type: {content_type}");
+    let html = String::from_utf8_lossy(&bytes);
+    assert!(html.contains("<svg"), "页面里应内嵌二维码");
+    assert!(html.contains("http://127.0.0.1:"), "应显示访问地址: {html}");
+
+    // /api/auth/state 要带上手机使用的地址，前端据此展示
+    let (_, state) = send(&app, "GET", "/api/auth/state", None).await;
+    assert!(
+        state["share_url"].as_str().unwrap_or_default().starts_with("http://"),
+        "{state}"
+    );
+}
+
 #[tokio::test]
 async fn tray_reset_password_clears_password_and_sessions() {
     let app = new_app();

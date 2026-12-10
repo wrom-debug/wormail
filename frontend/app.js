@@ -22,7 +22,7 @@ const state = {
   activeGroup: 'all',
   contactEdit: null,
   groupEdit: null,
-  auth: { enabled: false, authenticated: false, bind: '', loopback: true, cookie_secure: false },
+  auth: { enabled: false, authenticated: false, bind: '', loopback: true, cookie_secure: false, share_url: '' },
   mobileView: 'accounts',
   currentDetail: null,
   // 是否允许加载邮件里的外部图片（默认关闭，防追踪像素）
@@ -2712,6 +2712,7 @@ $('btn-settings').addEventListener('click', async () => {
     $('set-contacts-auto').checked = true;
   }
   openModal('modal-settings');
+  loadAuthState().then(loadQrSection);
 });
 
 $('set-load-images').addEventListener('change', (event) => {
@@ -2788,6 +2789,22 @@ async function loadAuthState() {
       true,
       12000,
     );
+  }
+}
+
+function loadQrSection() {
+  const img = $('set-qr');
+  if (!img) return;
+  const auth = state.auth || {};
+  img.src = `/api/qr.svg?t=${Date.now()}`;
+  $('set-qr-url').textContent = auth.share_url || `http://127.0.0.1:8765`;
+  const hint = $('set-qr-hint');
+  if (auth.loopback) {
+    hint.textContent = '当前是「仅本机访问」，手机扫码打不开。右键点击系统托盘图标 → 「局域网可访问」后再扫。';
+  } else if (!auth.enabled) {
+    hint.textContent = '局域网可访问但还没有访问密码：手机扫码会直接进入，建议先设置密码。';
+  } else {
+    hint.textContent = '手机与电脑连同一个 Wi-Fi，扫码后输入访问密码即可。';
   }
 }
 
@@ -2887,6 +2904,7 @@ window.addEventListener('resize', () => {
 // ---------------------------------------------------------------- 启动
 
 $('lan-warning-set').addEventListener('click', () => openPasswordDialog());
+$('set-qr-open').addEventListener('click', () => window.open('/qr', '_blank'));
 
 loadAuthState();
 
