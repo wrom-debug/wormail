@@ -369,7 +369,7 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir, DefaultDataDir, ConfigDir, Locations: String;
+  DataDir, StandardDataDir, ConfigDir, Locations: String;
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
@@ -377,7 +377,7 @@ begin
   if KeepLocalData then
     Exit;
 
-  DefaultDataDir := ExpandConstant('{localappdata}\wormail');
+  StandardDataDir := ExpandConstant('{localappdata}\wormail');
   ConfigDir := ExpandConstant('{userappdata}\wormail');
   DataDir := ConfiguredDataDir;
 
@@ -406,8 +406,8 @@ begin
   end;
 
   { 默认位置（若与自定义位置不同）也清理 }
-  if not SameText(DataDir, DefaultDataDir) then
-    DelTree(DefaultDataDir, True, True, True);
+  if not SameText(DataDir, StandardDataDir) then
+    DelTree(StandardDataDir, True, True, True);
 
   RegDeleteKeyIncludingSubkeys(HKCU, 'Software\wormail');
 
