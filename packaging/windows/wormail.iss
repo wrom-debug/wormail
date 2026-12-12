@@ -70,12 +70,19 @@ Filename: "taskkill.exe"; Parameters: "/IM {#AppExeName} /F"; Flags: runhidden; 
 var
   KeepLocalData: Boolean;
   ConfiguredDataDir: String;
-  DataDirPage: TInputQueryWizardPage;
+  DataDirPage: TInputDirWizardPage;
+  ResetDataDirBtn: TNewButton;
+
+function DefaultDataDir(): String;
+begin
+  Result := ExpandConstant('{localappdata}\wormail');
+end;
 
 { 校验数据目录：绝对路径、非用户主目录、可创建且可写 }
 function ValidateDataDir(Dir: String; var Reason: String): Boolean;
 var
   Probe: String;
+  HomeDir: String;
 begin
   Dir := Trim(Dir);
   Reason := '';
@@ -89,17 +96,19 @@ begin
   if (Length(Dir) <= 3) or
      ((Copy(Dir, 2, 1) <> ':') and (Copy(Dir, 1, 2) <> '\\')) then
   begin
-    Reason := '请填写绝对路径，例如 ' + ExpandConstant('{localappdata}') + '\wormail';
+    Reason := '请输入绝对路径（例如默认的 ' + DefaultDataDir() + '），不能是“relative\data”这种相对路径。';
     Exit;
   end;
-  if SameText(Dir, ExpandConstant('{userprofile}')) then
+  HomeDir := GetEnv('USERPROFILE');
+  if (HomeDir <> '') and SameText(Dir, HomeDir) then
   begin
-    Reason := '不能把用户主目录直接作为数据目录。';
+    Reason := '不能把用户主目录（' + HomeDir + '）直接作为数据目录。';
     Exit;
   end;
   if not ForceDirectories(Dir) then
   begin
-    Reason := '无法创建该目录，请换一个位置。';
+    Reason := '无法创建目录：' + #13#10 + Dir + #13#10#13#10 +
+      '请换一个你有写入权限的位置，或点击下方“恢复默认”（' + DefaultDataDir() + '）。';
     Exit;
   end;
   Probe := Dir;
@@ -108,20 +117,38 @@ begin
   Probe := Probe + '.wormail-write-test';
   if not SaveStringToFile(Probe, '1', False) then
   begin
-    Reason := '该目录不可写（可能需要管理员权限），请换一个可写目录。';
+    Reason := '无法写入该目录：' + #13#10 + Dir + #13#10#13#10 +
+      '常见原因：选到了 C:\Program Files 等受保护目录，或当前用户没有该文件夹的写入权限。' + #13#10 +
+      '请换一个可写目录，或点击下方“恢复默认”（' + DefaultDataDir() + '）。';
     Exit;
   end;
   DeleteFile(Probe);
   Result := True;
 end;
 
+procedure ResetDataDir(Sender: TObject);
+begin
+  DataDirPage.Values[0] := DefaultDataDir();
+end;
+
 procedure InitializeWizard;
 begin
-  DataDirPage := CreateInputQueryPage(wpSelectDir,
+  { 用 TInputDirWizardPage：自带“浏览”按钮，和安装目录选择页一致 }
+  DataDirPage := CreateInputDirPage(wpSelectDir,
     '数据目录', '选择邮件与数据的存放位置',
-    '邮件、账户、密码、日志都会保存在这里。直接使用默认值即可，也可以改到 D 盘等可写位置。');
-  DataDirPage.Add('数据目录：', False);
-  DataDirPage.Values[0] := ExpandConstant('{localappdata}\wormail');
+    '邮件、账户、密码、日志都会保存在这里。直接使用默认值即可；也可以点“浏览”改到 D 盘等可写位置。',
+    False);
+  DataDirPage.Add('数据目录：', False, DefaultDataDir());
+
+  { 在输入框下方加一个“恢复默认”按钮，防止用户选到不可写目录后不知道填什么 }
+  ResetDataDirBtn := TNewButton.Create(WizardForm);
+  ResetDataDirBtn.Parent := DataDirPage.Surface;
+  ResetDataDirBtn.Caption := '恢复默认';
+  ResetDataDirBtn.OnClick := @ResetDataDir;
+  ResetDataDirBtn.Left := DataDirPage.Edits[0].Left;
+  ResetDataDirBtn.Top := DataDirPage.Edits[0].Top + DataDirPage.Edits[0].Height + ScaleY(10);
+  ResetDataDirBtn.Width := ScaleX(100);
+  ResetDataDirBtn.Height := ScaleY(25);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -133,7 +160,9 @@ begin
   begin
     if not ValidateDataDir(DataDirPage.Values[0], Reason) then
     begin
-      MsgBox(Reason, mbError, MB_OK);
+      if MsgBox(Reason + #13#10#13#10 +
+        '是否恢复为默认数据目录（' + DefaultDataDir() + '）？', mbError, MB_YESNO) = IDYES then
+        DataDirPage.Values[0] := DefaultDataDir();
       Result := False;
     end;
   end;
@@ -359,7 +388,7 @@ begin
   if DataDir <> '' then
   begin
     if (Length(DataDir) <= 3) or
-       SameText(DataDir, ExpandConstant('{userprofile}')) or
+       SameText(DataDir, GetEnv('USERPROFILE')) or
        SameText(DataDir, ExpandConstant('{app}')) or
        SameText(DataDir, ExpandConstant('{localappdata}')) or
        SameText(DataDir, ExpandConstant('{userappdata}')) then
