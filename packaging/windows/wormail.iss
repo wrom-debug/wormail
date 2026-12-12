@@ -138,7 +138,7 @@ begin
     '数据目录', '选择邮件与数据的存放位置',
     '邮件、账户、密码、日志都会保存在这里。直接使用默认值即可；也可以点“浏览”改到 D 盘等可写位置。',
     False, '');
-  DataDirPage.Add('数据目录：', False);
+  DataDirPage.Add('数据目录：');
   DataDirPage.Values[0] := DefaultDataDir();
 
   { 在输入框下方加一个“恢复默认”按钮，防止用户选到不可写目录后不知道填什么 }
