@@ -137,7 +137,7 @@ begin
   DataDirPage := CreateInputDirPage(wpSelectDir,
     '数据目录', '选择邮件与数据的存放位置',
     '邮件、账户、密码、日志都会保存在这里。直接使用默认值即可；也可以点“浏览”改到 D 盘等可写位置。',
-    False);
+    False, '');
   DataDirPage.Add('数据目录：', False);
   DataDirPage.Values[0] := DefaultDataDir();
 
