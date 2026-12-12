@@ -3111,14 +3111,27 @@ async function loadConfigSection() {
   }
 
   body.innerHTML = '';
-  body.appendChild(configRow('数据目录', `${cfg.data_dir}\n来源：${cfg.data_dir_source}`, cfg.data_dir));
-  if (cfg.data_dir_fallback) {
-    body.appendChild(configRow('回退原因', cfg.data_dir_fallback));
+  body.appendChild(configRow(
+    '运行形态',
+    cfg.mode === 'portable' ? '便携版（配置与数据都在程序目录）' : '安装版（配置在用户配置目录）',
+  ));
+  body.appendChild(configRow(
+    '数据目录',
+    `${cfg.data_dir}\n来源：${cfg.data_dir_source}` +
+      (cfg.data_dir_writable === false ? '\n状态：不可写' : ''),
+    cfg.data_dir,
+  ));
+  if (cfg.data_dir_writable === false) {
+    body.appendChild(configRow(
+      '数据目录不可写',
+      `请编辑 ${cfg.config_path}，把 "data_dir" 改成一个可写目录（或删除该字段使用默认目录），保存后重启 wormail。`,
+    ));
   }
   body.appendChild(configRow('程序位置', cfg.exe_path, cfg.exe_path));
   body.appendChild(configRow(
     '配置文件',
-    cfg.config_exists ? cfg.config_path : `${cfg.config_path}（不存在，使用默认值）`,
+    (cfg.config_exists ? cfg.config_path : `${cfg.config_path}（不存在，将自动生成）`) +
+      (cfg.config_writable === false ? '（不可写）' : ''),
     cfg.config_path,
   ));
   body.appendChild(configRow('日志', cfg.log_path, cfg.log_path));
@@ -3130,11 +3143,11 @@ async function loadConfigSection() {
 
   const note = $('set-config-note');
   if (cfg.portable) {
-    note.textContent = '便携模式：数据就在程序目录下，整个安装目录可以直接拷走。';
-  } else if (cfg.data_dir_fallback) {
-    note.textContent = '安装目录不可写，数据放在用户目录；换机或备份时注意这里是实际位置。';
+    note.textContent = '便携模式：config.json 与 data 都在程序目录，整个文件夹可以直接拷走。';
+  } else if (cfg.data_dir_writable === false) {
+    note.textContent = '当前数据目录不可写。请按上面的提示修改 config.json 的 data_dir 后重启；否则收取/导入/恢复都会失败。';
   } else {
-    note.textContent = '数据目录的优先级：环境变量 → 配置文件 → 旧版 ./data → 用户目录旧库 → 安装目录 data → 平台默认目录。';
+    note.textContent = '安装版：配置固定在用户配置目录；数据目录由 config.json 的 "data_dir" 指定，默认在用户数据目录。';
   }
 
   // 手机访问：下拉选择网卡地址，再生成二维码

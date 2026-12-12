@@ -44,10 +44,8 @@ pub struct AppState {
     pub bind_from_env: bool,
     /// 数据目录来自哪一级配置（设置页展示用）
     pub data_dir_source: config::DataDirSource,
-    /// 是否便携模式（数据在程序目录）
+    /// 是否便携模式（配置与数据在程序目录）
     pub portable_data_dir: bool,
-    /// 没能放到安装目录时的原因
-    pub data_dir_fallback: Option<String>,
     /// 新邮件事件广播（SSE）
     pub events: tokio::sync::broadcast::Sender<events::MailEvent>,
 }
@@ -81,7 +79,6 @@ impl AppState {
         if let Some(inner) = Arc::get_mut(state) {
             inner.data_dir_source = config.data_dir_source;
             inner.portable_data_dir = config.portable_data_dir;
-            inner.data_dir_fallback = config.data_dir_fallback.clone();
         }
     }
 
@@ -150,7 +147,6 @@ impl AppState {
             bind_from_env,
             data_dir_source: config::DataDirSource::Platform,
             portable_data_dir: false,
-            data_dir_fallback: None,
             events: tokio::sync::broadcast::channel(64).0,
         }))
     }

@@ -19,6 +19,14 @@ use axum::Router;
 
 use crate::AppState;
 
+/// 备份上传上限：16GiB；32 位平台自动封顶到 `usize::MAX`。
+///
+/// 备份是整库 SQLite，体积随邮件量增长（几百 MB 到几 GB 很常见）。
+/// `backup_inspect` 是边收边写盘的，这里只用来挡异常/误操作，不作为内存缓冲依据。
+fn backup_body_limit() -> usize {
+    (16u64 * 1024 * 1024 * 1024).min(usize::MAX as u64) as usize
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         // 鉴权（登录页 / 登录 / 登出 / 设置密码）
@@ -71,7 +79,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/export/snapshot", post(import_export::export_snapshot))
         .route("/api/folders/{id}/export.zip", get(import_export::export_folder_zip))
-        .route("/api/import/backup/inspect", post(import_export::backup_inspect))
+        .route(
+            "/api/import/backup/inspect",
+            // 备份是整库文件（几十 MB 到几 GB），且处理器是流式落盘，不会把整库读进内存。
+            // 必须单独放宽：否则会继承全局 64MB 上限，大备份上传直接被 413 拒绝，
+            // 前端表现为「无法读取备份」。
+            post(import_export::backup_inspect)
+                .layer(axum::extract::DefaultBodyLimit::max(backup_body_limit())),
+        )
         .route("/api/import/backup/apply", post(import_export::backup_apply))
         .route("/api/backups/restore-point", get(import_export::restore_point))
         .route("/api/backups/undo", post(import_export::restore_undo))

@@ -26,37 +26,34 @@ wormail 使用说明
    同一时间只能运行一个实例，重复双击只会把已有页面再打开一次。
 
 2. 数据目录（数据库、密钥、日志都在这里）
-   默认就在程序旁边：<安装目录>\data
-   （想随程序/ U 盘一起搬走，直接拷整个安装目录即可）
 
-   如果安装目录不可写（例如装在 C:\Program Files 但不是以管理员运行），
-   程序会自动改用：%LOCALAPPDATA%\wormail
-   日志（server.log）里能看出实际用了哪一个目录。
+   安装版：默认 %LOCALAPPDATA%\wormail
+       安装时可以改成别的可写目录（如 D:\wormail-data）。
+       实际路径记录在配置文件 %APPDATA%\wormail\config.json 的 "data_dir" 字段。
 
-   从 1.2.0 升级上来的用户：如果 %LOCALAPPDATA%\wormail 里已经有数据库，
-   会继续用那里，不会另起一个空库；想搬到安装目录可以手动移动，或在
-   config.json 里写 "data_dir"。
+   便携版（portable zip）：解压目录下的 data 文件夹，
+       配置是解压目录下的 config.json，整个文件夹可以直接拷走 / 放 U 盘。
+
+   如果数据目录不可写（比如被改到 C:\Program Files 下，或 U 盘只读），
+   启动时会弹窗提示：编辑上面那个 config.json，把 "data_dir" 改成可写目录，
+   保存后重启即可。
 
    卸载会依次问两个界面（都可以点「取消」放弃卸载）：
      1) 确定要卸载 wormail 吗？  [卸载] [取消]
      2) 本地数据怎么处理？      ○保留  ○删除全部数据    [确定] [取消]
-   选「保留」或取消 = 数据不动；选「删除」并确定才会删除下列目录中实际存在的：
-               <安装目录>\data
-               %LOCALAPPDATA%\wormail
-               %APPDATA%\wormail（config.json）
-   注意：如果你在 config.json 里自定义过 data_dir，那个目录卸载时不会被
-   自动识别，需要手动删除。
+   选「保留」或取消 = 数据不动；选「删除」并确定会清理 config 里记录的数据目录，
+   并删除 %APPDATA%\wormail 下的配置。自定义到其他盘的数据目录也会被识别；
+   危险路径（磁盘根、用户主目录等）会自动跳过。
    换电脑迁移：连同 crypto.key 一起拷贝，否则已保存的邮箱密码需要重新填写。
 
 3. 改配置（可选）
-   把 config.example.json 改名为 config.json，放到：
-       Windows   %APPDATA%\wormail\config.json
-       macOS     ~/Library/Application Support/wormail/config.json
-       Linux     ~/.config/wormail/config.json
+   安装版：%APPDATA%\wormail\config.json
+   便携版：解压目录\config.json
+   （macOS 在 ~/Library/Application Support/wormail，Linux 在 ~/.config/wormail）
 
    支持的字段：
        bind          监听地址，默认 "127.0.0.1:8765"
-       data_dir      数据目录，默认见上面第 2 条
+       data_dir      数据目录（绝对路径），安装版默认 %LOCALAPPDATA%\wormail
        open_browser  启动后是否自动打开浏览器，默认 true
 
 4. 局域网 / 手机访问

@@ -1,8 +1,9 @@
 //! 当前运行配置：给「设置 → 当前配置」用的只读信息。
 //!
-//! 数据目录有多级来源（环境变量 / 配置文件 / 旧版 `./data` / 用户目录旧库 /
-//! 便携 / 平台默认），这里把「实际用的目录 + 来源 + 回退原因」一次说清楚，
-//! 顺便给出日志、配置文件、监听地址、本机所有局域网 IP。
+//! 两种形态：
+//! - 便携版：配置（config.json）与数据（data/）都在程序目录。
+//! - 安装版：配置固定在平台配置目录；数据目录由 config.json 的 `data_dir` 指定。
+//! 这里把运行形态、程序/配置/数据/日志路径、可写状态一次说清楚。
 
 use axum::extract::State;
 use axum::Json;
@@ -18,10 +19,23 @@ pub async fn get(State(state): State<SharedState>) -> ApiResult<Json<serde_json:
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .unwrap_or(8765);
 
-    let exe_path = std::env::current_exe()
+    let exe_path_buf = std::env::current_exe().ok();
+    let exe_path = exe_path_buf
+        .as_ref()
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or_default();
+    let install_dir = exe_path_buf
+        .as_ref()
+        .and_then(|path| path.parent().map(|dir| dir.to_string_lossy().to_string()))
+        .unwrap_or_default();
     let config_exists = state.config_path.exists();
+    let data_dir_writable = config::validate_data_dir(&state.data_dir).is_ok();
+    let config_writable = config::config_dir_writable(&state.config_path);
+    let mode = if state.portable_data_dir {
+        "portable"
+    } else {
+        "installed"
+    };
     let lan_ips: Vec<serde_json::Value> = config::lan_addresses()
         .into_iter()
         .map(|(name, ip)| {
@@ -36,13 +50,16 @@ pub async fn get(State(state): State<SharedState>) -> ApiResult<Json<serde_json:
     Ok(Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "platform": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        "mode": mode,
         "exe_path": exe_path,
+        "install_dir": install_dir,
         "data_dir": state.data_dir.to_string_lossy(),
         "data_dir_source": state.data_dir_source.label(),
+        "data_dir_writable": data_dir_writable,
         "portable": state.portable_data_dir,
-        "data_dir_fallback": state.data_dir_fallback,
         "config_path": state.config_path.to_string_lossy(),
         "config_exists": config_exists,
+        "config_writable": config_writable,
         "log_path": config::log_path(&state.data_dir).to_string_lossy(),
         "bind": bind,
         "loopback": state.is_loopback(),

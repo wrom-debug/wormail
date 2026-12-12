@@ -24,6 +24,8 @@ services:
       RUST_BACKTRACE: 1
       # 用端口映射模式时改成 0.0.0.0:8765
       WORMAIL_BIND: 127.0.0.1:8765
+      # 开发/测试固定用仓库里的 data/，避免新解析规则下落到用户目录
+      WORMAIL_DATA: /work/data
     command: ["sleep", "infinity"]
     restart: unless-stopped
 

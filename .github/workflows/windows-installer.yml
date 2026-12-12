@@ -53,7 +53,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\wormail.exe" "$stage\wormail.exe"
           Copy-Item "README.1.2.0.md" "$stage\README.md"
-          Copy-Item "packaging\common\config.example.json" "$stage\config.example.json"
           Copy-Item "packaging\common\如何运行.txt" "$stage\如何运行.txt"
           $exe = Get-Item "$stage\wormail.exe"
           Write-Host ("wormail.exe 大小：{0:N1} MB" -f ($exe.Length / 1MB))
@@ -79,7 +78,13 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ steps.version.outputs.version }}"
-          Compress-Archive -Path "dist\stage\*" `
+          # 便携版单独一个目录：额外放入 config.json 作为“便携标记”，
+          # 程序/配置/数据因此都在解压目录里（安装版 stage 不放 config.json）。
+          $portable = "dist\portable"
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item "dist\stage\*" $portable -Recurse -Force
+          Copy-Item "packaging\common\portable-config.json" "$portable\config.json" -Force
+          Compress-Archive -Path "$portable\*" `
             -DestinationPath "dist\wormail-$ver-windows-x64-portable.zip" -Force
 
       - name: 检查产物

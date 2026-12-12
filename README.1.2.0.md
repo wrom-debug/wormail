@@ -1,6 +1,21 @@
-# wormail v1.2.5
+# wormail v1.2.6
 
 本地优先的多账户邮件客户端：Rust 后端 + 浏览器前端，单个可执行文件，数据全部存在本地 SQLite。
+
+## v1.2.6 更新摘要
+
+- **安装 / 便携数据路径重构**
+  - 安装版：程序默认 `%LOCALAPPDATA%\Programs\wormail`，配置固定 `%APPDATA%\wormail\config.json`（记录绝对 `data_dir`），数据默认 `%LOCALAPPDATA%\wormail`
+  - 安装器新增「数据目录」选择页并校验可写；卸载可从配置定位数据目录并安全清理
+  - 便携版（portable zip）：程序 / `config.json` / `data` 全在同一目录，拷走即用
+  - 运行时数据目录不可写会弹窗明确提示要改的配置文件和 `data_dir` 字段
+  - 仅当前用户安装，无需管理员权限
+- **IMAP 同步修复**
+  - 服务器 UIDVALIDITY 变化时当次即清空并重拉，不再出现“邮件消失”
+  - 下载失败不再推进进度，失败邮件下次自动补拉
+  - 不再重复下载最后一封；LIST 兼容未加引号的文件夹名；文件夹类型精确匹配
+  - 登录支持含非 ASCII / 特殊字符的用户名或密码（IMAP literal）
+- **备份上传**：`.db` 备份上传上限放宽到 16GiB（原 64MB 导致大备份提示“无法读取备份”）
 
 ## v1.2 更新摘要
 
@@ -462,6 +477,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 8. HTTPS 尚未内置：局域网/VPN 下走 HTTP；需要 HTTPS 时请置于反向代理后，并设置 `WORMAIL_COOKIE_SECURE=1`
 10. 一次性导入大量 .eml 曾报 `Failed to fetch` / `File name too long`：分别由「单请求超过 64MB body limit」和「临时文件名过长」引起 [已完成：v1.2.4 改为分批上传 + 流式落盘 + 临时名截断]
 11. 邮件正文中的**相对路径图片**（如 `src="/x.png"`）仍无法显示，属邮件本身问题 [已完成]
+12. IMAP 按 `(account_id, message_id)` 去重：139 / 163 / QQ 这类「一封邮件只属于一个文件夹」的普通收件箱无影响；但 **Gmail** 等「同一封邮件会同时出现在多个文件夹（所有邮件 / 标签 / 星标）」的邮箱，本地只会把它放进**最先同步到的那个文件夹**，其它文件夹的列表与未读数会缺少这封。暂未改为按文件夹去重。
 
 ---
 
@@ -491,4 +507,4 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 ---
 
-*文档版本：v1.2.5*
+*文档版本：v1.2.6*

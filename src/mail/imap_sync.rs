@@ -36,26 +36,49 @@ pub struct ImapSyncReport {
 
 /// 根据服务器文件夹名推断本地类型（兼容 QQ/163/139 中文文件夹名）。
 pub fn folder_kind(name: &str) -> &'static str {
-    let lower = name.to_ascii_lowercase();
-    let leaf = lower
+    let leaf = name
         .rsplit(['/', '.', '\\'])
         .next()
-        .unwrap_or(&lower)
-        .to_string();
+        .unwrap_or(name)
+        .trim();
+    let key = leaf.to_ascii_lowercase();
+    // 用精确匹配而不是 contains：否则 Presents / Consent / Absent 会被误判成 sent。
+    let hit = |aliases: &[&str]| aliases.iter().any(|alias| key == *alias);
 
-    if leaf == "inbox" || leaf.contains("收件箱") {
+    if key == "inbox" || hit(&["收件箱"]) {
         "inbox"
-    } else if leaf.contains("sent") || leaf.contains("已发送") || leaf.contains("发件箱") {
+    } else if hit(&[
+        "sent",
+        "sent messages",
+        "sent items",
+        "sent mail",
+        "已发送",
+        "已发送邮件",
+        "发件箱",
+    ]) {
         "sent"
-    } else if leaf.contains("draft") || leaf.contains("草稿") {
+    } else if hit(&["drafts", "draft", "草稿箱", "草稿"]) {
         "drafts"
-    } else if leaf.contains("trash")
-        || leaf.contains("deleted")
-        || leaf.contains("已删除")
-        || leaf.contains("废件")
-    {
+    } else if hit(&[
+        "trash",
+        "deleted",
+        "deleted items",
+        "deleted messages",
+        "bin",
+        "已删除",
+        "已删除邮件",
+        "废件箱",
+        "废纸篓",
+    ]) {
         "trash"
-    } else if leaf.contains("junk") || leaf.contains("spam") || leaf.contains("垃圾") {
+    } else if hit(&[
+        "junk",
+        "junk e-mail",
+        "junk email",
+        "spam",
+        "垃圾邮件",
+        "垃圾箱",
+    ]) {
         "junk"
     } else {
         "custom"
@@ -147,6 +170,8 @@ struct ConnectionConfig {
     host: String,
     port: u16,
     ssl: bool,
+    /// 仅测试用：允许不加密的明文连接（连接到本地 mock 服务器）。生产构造恒为 false。
+    allow_plain: bool,
     username: String,
     password: String,
 }
@@ -170,6 +195,11 @@ fn quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// IMAP 的 quoted-string 只允许 7bit；含非 ASCII/控制字符时优先用 literal 发送。
+fn needs_literal(value: &str) -> bool {
+    value.bytes().any(|b| b < 0x20 || b >= 0x7f)
+}
+
 fn trailing_literal_size(text: &str) -> Option<usize> {
     if !text.ends_with('}') {
         return None;
@@ -178,30 +208,78 @@ fn trailing_literal_size(text: &str) -> Option<usize> {
     text[start + 1..text.len() - 1].parse::<usize>().ok()
 }
 
-/// 解析一行里的最后一个引号字符串（LIST 的文件夹名）。
-fn last_quoted(text: &str) -> Option<String> {
-    let mut result = None;
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for ch in text.chars() {
-        if in_quotes {
-            if escaped {
-                current.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                result = Some(std::mem::take(&mut current));
-                in_quotes = false;
-            } else {
-                current.push(ch);
-            }
-        } else if ch == '"' {
-            in_quotes = true;
+/// 按 RFC 3501 解析 `* LIST (flags) "delimiter" mailbox` 里的邮箱名。
+/// 支持 mailbox 为 quoted-string 或未加引号的 atom；literal 由调用方传入。
+fn parse_list_mailbox(text: &str, literal: Option<&[u8]>) -> Option<String> {
+    let trimmed = text.trim_end();
+    let upper = trimmed.to_ascii_uppercase();
+    if !upper.starts_with("* LIST") {
+        return None;
+    }
+    let open = trimmed.find('(')?;
+    let close = trimmed[open..].find(')')? + open;
+    let bytes = trimmed.as_bytes();
+    let mut idx = skip_spaces(bytes, close + 1);
+
+    // 分隔符：quoted-string / NIL / atom
+    if bytes.get(idx) == Some(&b'"') {
+        let (_, next) = parse_quoted(trimmed, idx)?;
+        idx = next;
+    } else if upper.get(idx..).map(|s| s.starts_with("NIL")).unwrap_or(false) {
+        idx += 3;
+    } else {
+        while idx < bytes.len() && bytes[idx] != b' ' {
+            idx += 1;
         }
     }
-    result
+    idx = skip_spaces(bytes, idx);
+
+    // 邮箱名：literal 优先；其次 quoted-string；最后 atom
+    if let Some(literal) = literal {
+        return Some(String::from_utf8_lossy(literal).into_owned());
+    }
+    if bytes.get(idx) == Some(&b'"') {
+        let (name, _) = parse_quoted(trimmed, idx)?;
+        Some(name)
+    } else {
+        let name = trimmed.get(idx..)?.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+}
+
+fn skip_spaces(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx] == b' ' {
+        idx += 1;
+    }
+    idx
+}
+
+fn parse_quoted(text: &str, start: usize) -> Option<(String, usize)> {
+    let slice = text.get(start..)?;
+    let mut chars = slice.char_indices();
+    let (_, first) = chars.next()?;
+    if first != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for (offset, ch) in chars {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some((out, start + offset + ch.len_utf8()));
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 impl Imap {
@@ -211,19 +289,24 @@ impl Imap {
         tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
         tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
 
-        if !config.ssl {
+        let mut client = if config.ssl {
+            let tls = TlsConnector::builder()
+                .build()
+                .map_err(|e| anyhow!("初始化 TLS 失败: {e}"))?;
+            let stream = tls
+                .connect(&config.host, tcp)
+                .map_err(|e| anyhow!("TLS 握手失败: {e}"))?;
+            Self {
+                reader: BufReader::new(Stream::Tls(Box::new(stream))),
+                tag: 0,
+            }
+        } else if config.allow_plain {
+            Self {
+                reader: BufReader::new(Stream::Plain(tcp)),
+                tag: 0,
+            }
+        } else {
             bail!("IMAP 需要 SSL/TLS，请在账户设置里勾选 SSL（常用端口 993）");
-        }
-        let tls = TlsConnector::builder()
-            .build()
-            .map_err(|e| anyhow!("初始化 TLS 失败: {e}"))?;
-        let stream = tls
-            .connect(&config.host, tcp)
-            .map_err(|e| anyhow!("TLS 握手失败: {e}"))?;
-
-        let mut client = Self {
-            reader: BufReader::new(Stream::Tls(Box::new(stream))),
-            tag: 0,
         };
         let greeting = client.read_line()?;
         if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
@@ -234,11 +317,7 @@ impl Imap {
 
     fn connect_and_login(config: &ConnectionConfig) -> Result<Self> {
         let mut client = Self::connect(config)?;
-        let result = client.command(&format!(
-            "LOGIN {} {}",
-            quote(&config.username),
-            quote(&config.password)
-        ))?;
+        let result = client.login(&config.username, &config.password)?;
         if !result.status.contains(" OK") {
             bail!("IMAP 登录失败: {}", result.status);
         }
@@ -277,7 +356,43 @@ impl Imap {
         self.tag += 1;
         let tag = format!("a{}", self.tag);
         self.send_line(&format!("{tag} {command}"))?;
+        self.read_reply(&tag)
+    }
 
+    /// 用 literal 方式发送 LOGIN，兼容含非 ASCII/特殊字符的用户名或密码
+    ///（IMAP 的 quoted-string 只允许 7bit，中文授权码等必须走 literal）。
+    fn login(&mut self, username: &str, password: &str) -> Result<CommandResult> {
+        self.tag += 1;
+        let tag = format!("a{}", self.tag);
+        let mut line = format!("{tag} LOGIN");
+        for value in [username, password] {
+            if needs_literal(value) {
+                line.push_str(&format!(" {{{}}}", value.len()));
+                self.send_line(&line)?;
+                self.wait_continuation()?;
+                let stream = self.reader.get_mut();
+                stream.write_all(value.as_bytes())?;
+                stream.flush()?;
+                line.clear();
+            } else {
+                line.push(' ');
+                line.push_str(&quote(value));
+            }
+        }
+        self.send_line(&line)?;
+        self.read_reply(&tag)
+    }
+
+    fn wait_continuation(&mut self) -> Result<()> {
+        let line = self.read_line()?;
+        if line.starts_with('+') {
+            Ok(())
+        } else {
+            bail!("IMAP 服务器未接受 literal 续行: {line}");
+        }
+    }
+
+    fn read_reply(&mut self, tag: &str) -> Result<CommandResult> {
         let mut untagged: Vec<ResponseLine> = Vec::new();
         loop {
             let mut text = self.read_line()?;
@@ -356,6 +471,7 @@ fn connection_config(account: &crate::models::Account, password: &str) -> Result
             .filter(|u| !u.trim().is_empty())
             .unwrap_or_else(|| account.email_address.clone()),
         password: password.to_string(),
+        allow_plain: false,
     })
 }
 
@@ -444,13 +560,19 @@ fn sync_one_folder(
         }
     }
 
-    let (last_uid, stored_validity) = {
+    let (mut last_uid, stored_validity) = {
         let conn = state.db.lock().unwrap();
         queries::get_sync_state(&conn, account_id, folder_id)?
     };
 
+    // 服务器 UIDVALIDITY 变化 = 它把邮件「重新编号」了，旧 UID 全部失效。
+    // 清空本地该文件夹的 IMAP 邮件，并把进度归零；本地变量也要归零，
+    // 否则下面仍会用旧 last_uid 去搜索，当次一封都拉不到。
     if let (Some(current), Some(stored)) = (uid_validity, stored_validity) {
         if current as i64 != stored {
+            tracing::info!(
+                "IMAP 「{display_name}」UIDVALIDITY {stored} -> {current}，清空并从头重同步"
+            );
             let conn = state.db.lock().unwrap();
             conn.execute(
                 "DELETE FROM messages WHERE folder_id = ?1 AND source = 'imap'",
@@ -463,10 +585,12 @@ fn sync_one_folder(
                 Some(0),
                 uid_validity.map(|v| v as i64),
             )?;
+            last_uid = None;
         }
     }
 
-    let search_query = format!("UID SEARCH UID {}:*", last_uid.unwrap_or(0).max(0) + 1);
+    let progress_floor = last_uid.unwrap_or(0).max(0) as u32;
+    let search_query = format!("UID SEARCH UID {}:*", progress_floor + 1);
     tracing::info!("IMAP 「{display_name}」{search_query}");
     let searched = session.command(&search_query)?;
     if !searched.status.contains(" OK") {
@@ -485,6 +609,10 @@ fn sync_one_folder(
         }
     }
     uids.sort_unstable();
+    // `UID SEARCH n:*` 的 `*` 代表最大 UID；不少服务器在 n 已超过最大 UID 时，
+    // 仍会把最大那封返回。过滤掉 <= 已同步进度的，避免每轮重复下载最后一封
+    //（去重能挡住重复入库，但正文/附件会被白白下载一遍）。
+    uids.retain(|uid| *uid > progress_floor);
 
     if uids.is_empty() {
         session.logout();
@@ -500,7 +628,13 @@ fn sync_one_folder(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
+    let mut advance_to = progress_floor;
+    let mut blocked = false;
+
     for chunk in uids.chunks(20) {
+        if blocked {
+            break;
+        }
         let uid_set = chunk
             .iter()
             .map(|uid| uid.to_string())
@@ -511,7 +645,18 @@ fn sync_one_folder(
         let fetched = match session.command(&format!(
             "UID FETCH {uid_set} (UID FLAGS BODY.PEEK[])"
         )) {
-            Ok(result) => result,
+            Ok(result) if result.status.contains(" OK") => result,
+            Ok(result) => {
+                // 服务器明确返回 NO/BAD：整批算失败，不能推进进度
+                report.failed += chunk.len() as i64;
+                report
+                    .errors
+                    .push(format!("拉取「{display_name}」失败: {}", result.status));
+                for _ in 0..chunk.len() {
+                    progress.tick();
+                }
+                break;
+            }
             Err(err) => {
                 report.failed += chunk.len() as i64;
                 report
@@ -520,9 +665,12 @@ fn sync_one_folder(
                 for _ in 0..chunk.len() {
                     progress.tick();
                 }
-                continue;
+                break;
             }
         };
+
+        // 本批每封的处理结果：true=已入库/已存在（可推进），false=失败
+        let mut outcomes: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
 
         for line in &fetched.untagged {
             let upper = line.text.to_ascii_uppercase();
@@ -539,6 +687,9 @@ fn sync_one_folder(
                 });
 
             let (Some(uid), Some(body)) = (uid, line.literal.as_ref().map(|v| v.as_slice())) else {
+                if let Some(uid) = uid {
+                    outcomes.insert(uid, false);
+                }
                 report.failed += 1;
                 progress.tick();
                 continue;
@@ -554,11 +705,12 @@ fn sync_one_folder(
             let is_read = flag_text.contains("\\SEEN");
             let is_starred = flag_text.contains("\\FLAGGED");
 
-            match parse_eml(body) {
+            let ok = match parse_eml(body) {
                 Ok(parsed) => {
                     let conn = state.db.lock().unwrap();
                     if queries::exists_message(&conn, account_id, &parsed.dedupe_key)? {
                         report.skipped += 1;
+                        true
                     } else {
                         let message = NewMessage {
                             account_id,
@@ -597,10 +749,12 @@ fn sync_one_folder(
                                     );
                                 }
                                 report.inserted += 1;
+                                true
                             }
                             Err(err) => {
                                 report.failed += 1;
                                 report.errors.push(format!("UID {uid} 写入失败: {err}"));
+                                false
                             }
                         }
                     }
@@ -608,19 +762,32 @@ fn sync_one_folder(
                 Err(err) => {
                     report.failed += 1;
                     report.errors.push(format!("UID {uid} 解析失败: {err}"));
+                    false
                 }
-            }
+            };
+            outcomes.insert(uid, ok);
             progress.tick();
+        }
+
+        // 只推进到「连续成功」的最大 UID；遇到第一封失败就停下，
+        // 让失败及之后的邮件下次还能被重新拉取，不会漏信。
+        for uid in chunk.iter().copied() {
+            if outcomes.get(&uid).copied().unwrap_or(false) {
+                advance_to = uid;
+            } else {
+                blocked = true;
+                break;
+            }
         }
     }
 
-    if let Some(max_uid) = uids.iter().max() {
+    {
         let conn = state.db.lock().unwrap();
         queries::upsert_sync_state(
             &conn,
             account_id,
             folder_id,
-            Some(*max_uid as i64),
+            Some(advance_to as i64),
             uid_validity.map(|v| v as i64),
         )?;
         queries::recalc_folder_counts(&conn, folder_id)?;
@@ -647,11 +814,23 @@ pub fn sync_account_with_progress(
         );
     }
     let config = connection_config(&account, &password)?;
+    sync_with_config(state, account_id, &config, &mut on_progress)
+}
 
+/// 用给定连接配置执行一次同步。抽成独立函数，便于测试注入本地 mock 服务器。
+fn sync_with_config(
+    state: &AppState,
+    account_id: i64,
+    config: &ConnectionConfig,
+    on_progress: &mut dyn FnMut(i64, i64),
+) -> Result<ImapSyncReport> {
     // 文件夹列表
     let folders: Vec<String> = {
         let mut session = Imap::connect_and_login(&config)?;
-        tracing::info!("IMAP 已登录 {}，读取文件夹列表", account.email_address);
+        tracing::info!(
+            "IMAP 已登录 {}，读取文件夹列表",
+            config.username
+        );
         let listed = session.command("LIST \"\" \"*\"")?;
         if !listed.status.contains(" OK") {
             bail!("读取文件夹列表失败: {}", listed.status);
@@ -670,7 +849,7 @@ pub fn sync_account_with_progress(
             if flags.contains("\\NOSELECT") {
                 continue;
             }
-            if let Some(name) = last_quoted(&line.text) {
+            if let Some(name) = parse_list_mailbox(&line.text, line.literal.as_deref()) {
                 names.push(name);
             }
         }
@@ -690,7 +869,7 @@ pub fn sync_account_with_progress(
     let mut progress = ProgressSink {
         processed: 0,
         total: 0,
-        callback: &mut on_progress,
+        callback: on_progress,
     };
 
     for remote in folders {
@@ -741,6 +920,7 @@ pub fn test_connection(
         host: host.to_string(),
         port,
         ssl,
+        allow_plain: false,
         username: username.to_string(),
         password: password.to_string(),
     };
@@ -772,7 +952,17 @@ pub fn test_connection(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_mutf7, folder_kind, last_quoted};
+    use super::{
+        decode_mutf7, folder_kind, parse_list_mailbox, sync_with_config, ConnectionConfig, Imap,
+    };
+    use crate::db::queries;
+    use crate::models::AccountInput;
+    use crate::AppState;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
     #[test]
     fn detects_common_folder_kinds() {
@@ -786,6 +976,12 @@ mod tests {
         assert_eq!(folder_kind("Junk"), "junk");
         assert_eq!(folder_kind("垃圾邮件"), "junk");
         assert_eq!(folder_kind("Other"), "custom");
+        // 不能因为名字里含 sent 就误判
+        assert_eq!(folder_kind("Presents"), "custom");
+        assert_eq!(folder_kind("Consent"), "custom");
+        assert_eq!(folder_kind("Nonsense"), "custom");
+        // 带层级分隔符时只看最后一级
+        assert_eq!(folder_kind("INBOX.Sent"), "sent");
     }
 
     #[test]
@@ -798,14 +994,580 @@ mod tests {
     }
 
     #[test]
-    fn parses_quoted_folder_names() {
+    fn parses_list_mailbox_names() {
         assert_eq!(
-            last_quoted("* LIST (\\HasNoChildren) \"/\" \"INBOX\"").as_deref(),
+            parse_list_mailbox("* LIST (\\HasNoChildren) \"/\" \"INBOX\"", None).as_deref(),
             Some("INBOX")
         );
         assert_eq!(
-            last_quoted("* LIST (\\Noselect) \"/\" \"&XfJT0ZAB-\"").as_deref(),
+            parse_list_mailbox("* LIST (\\Noselect) \"/\" \"&XfJT0ZAB-\"", None).as_deref(),
             Some("&XfJT0ZAB-")
         );
+        // 未加引号的 atom 名字：不能把分隔符 "/" 当成名字
+        assert_eq!(
+            parse_list_mailbox("* LIST (\\HasNoChildren) \"/\" INBOX", None).as_deref(),
+            Some("INBOX")
+        );
+        assert_eq!(
+            parse_list_mailbox("* LIST (\\HasNoChildren) \".\" Sent", None).as_deref(),
+            Some("Sent")
+        );
+        // mailbox 用 literal 返回
+        assert_eq!(
+            parse_list_mailbox("* LIST (\\HasNoChildren) \"/\" {5}", Some(b"Inbox")).as_deref(),
+            Some("Inbox")
+        );
     }
+
+    /// 用户名/密码含非 ASCII（如中文授权码）时，必须走 IMAP literal，
+    /// 不能塞进 quoted-string。这里用一个极简服务器验证实际发送的字节与续行流程。
+    #[test]
+    fn login_uses_literal_for_non_ascii_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            write_str(&mut writer, "* OK mock ready\r\n");
+
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            assert!(first.starts_with("a1 LOGIN {"), "got {first:?}");
+            let ulen: usize = first
+                .trim()
+                .trim_start_matches("a1 LOGIN {")
+                .trim_end_matches('}')
+                .parse()
+                .unwrap();
+            write_str(&mut writer, "+ continue\r\n");
+            let mut user = vec![0u8; ulen];
+            reader.read_exact(&mut user).unwrap();
+            assert_eq!(String::from_utf8(user).unwrap(), "收件人");
+
+            let mut second = String::new();
+            reader.read_line(&mut second).unwrap();
+            let second = second.trim();
+            assert!(second.starts_with('{'), "got {second:?}");
+            let plen: usize = second
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .parse()
+                .unwrap();
+            write_str(&mut writer, "+ continue\r\n");
+            let mut pass = vec![0u8; plen];
+            reader.read_exact(&mut pass).unwrap();
+            assert_eq!(String::from_utf8(pass).unwrap(), "中文密码");
+
+            let mut end = String::new();
+            reader.read_line(&mut end).unwrap();
+            assert_eq!(end.trim(), "");
+            write_str(&mut writer, "a1 OK LOGIN completed\r\n");
+        });
+
+        let config = ConnectionConfig {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            ssl: false,
+            allow_plain: true,
+            username: "收件人".to_string(),
+            password: "中文密码".to_string(),
+        };
+        let mut client = Imap::connect(&config).expect("connect");
+        let result = client
+            .login(&config.username, &config.password)
+            .expect("login");
+        assert!(result.status.contains(" OK"), "{}", result.status);
+        handle.join().unwrap();
+    }
+
+// ===================== 假邮箱（mock IMAP 服务器） =====================
+// 用本地明文 TCP 充当一个可控的 IMAP 服务器：按脚本返回文件夹列表、UIDVALIDITY、
+// 搜索结果与 FETCH 内容，并支持“故意让某封下载失败 / 文件夹名不加引号”等情形，
+// 便于离线复现各类同步问题，不依赖任何真实邮箱。
+
+#[derive(Clone)]
+struct MockMessage {
+    uid: u32,
+    raw: Vec<u8>,
+    seen: bool,
+    flagged: bool,
+}
+
+#[derive(Clone)]
+struct MockFolder {
+    name: String,
+    uid_validity: u32,
+    messages: Vec<MockMessage>,
+    /// 对这些 UID 的 FETCH 不返回 literal，模拟单封下载失败
+    fail_fetch: Vec<u32>,
+    /// LIST 时是否给邮箱名加引号；false 用于复现“未加引号解析错误”
+    quote_names: bool,
+}
+
+struct Script {
+    folders: Vec<MockFolder>,
+}
+
+fn mock_message(uid: u32) -> MockMessage {
+    let raw = format!(
+        "Message-ID: <mock-{uid}@wormail.test>\r\n\
+         Subject: Mock {uid}\r\n\
+         From: Alice <alice@example.com>\r\n\
+         To: Bob <bob@example.com>\r\n\
+         Date: Mon, 01 Jan 2024 00:00:00 +0000\r\n\
+         \r\n\
+         Hello body {uid}\r\n"
+    )
+    .into_bytes();
+    MockMessage {
+        uid,
+        raw,
+        seen: false,
+        flagged: false,
+    }
+}
+
+struct MockImap {
+    addr: std::net::SocketAddr,
+    script: Arc<Mutex<Script>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockImap {
+    fn start(folders: Vec<MockFolder>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock imap");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let script = Arc::new(Mutex::new(Script { folders }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let script_bg = Arc::clone(&script);
+        let shutdown_bg = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        serve_connection(stream, &script_bg);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            script,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    /// 运行期间动态调整脚本（例如切换“让哪些 UID 下载失败”）。
+    fn with_script<R>(&self, f: impl FnOnce(&mut Script) -> R) -> R {
+        let mut guard = self.script.lock().unwrap();
+        f(&mut guard)
+    }
+}
+
+impl Drop for MockImap {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // 唤醒阻塞在 accept 上的循环
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn write_str(w: &mut TcpStream, text: &str) {
+    let _ = w.write_all(text.as_bytes());
+    let _ = w.flush();
+}
+
+/// 去掉命令里的引号，取出邮箱名。
+fn command_mailbox(rest: &str) -> String {
+    let rest = rest.trim();
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in stripped.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        rest.to_string()
+    }
+}
+
+/// 计算结果集，模拟 `UID SEARCH UID a:*`。`*` 取最大 UID；当 a 超过最大 UID 时，
+/// 按多数服务器行为仍把最大那封包含进来（用于暴露“每次重复拉最后一封”）。
+fn compute_search(folders: &[MockFolder], selected: Option<usize>, rest: &str) -> Vec<u32> {
+    let Some(idx) = selected else {
+        return Vec::new();
+    };
+    let folder = &folders[idx];
+    let expr = rest.get("UID SEARCH UID ".len()..).unwrap_or("").trim();
+    let (start_text, end_text) = expr.split_once(':').unwrap_or((expr, "*"));
+    let max_uid = folder.messages.iter().map(|m| m.uid).max().unwrap_or(0);
+    let start = start_text.parse::<u32>().unwrap_or(0);
+    let end = if end_text == "*" {
+        max_uid
+    } else {
+        end_text.parse::<u32>().unwrap_or(max_uid)
+    };
+    let (lo, hi) = (start.min(end), start.max(end));
+    let mut uids: Vec<u32> = folder
+        .messages
+        .iter()
+        .map(|m| m.uid)
+        .filter(|uid| *uid >= lo && *uid <= hi)
+        .collect();
+    uids.sort_unstable();
+    uids
+}
+
+fn serve_connection(stream: TcpStream, script: &Arc<Mutex<Script>>) {
+    let mut writer = stream.try_clone().expect("clone mock stream");
+    let mut reader = BufReader::new(stream);
+    write_str(&mut writer, "* OK mock IMAP ready\r\n");
+    let mut selected: Option<usize> = None;
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            continue;
+        }
+        let (tag, rest) = match line.split_once(' ') {
+            Some((tag, rest)) => (tag.to_string(), rest.trim().to_string()),
+            None => (line.to_string(), String::new()),
+        };
+        let upper = rest.to_ascii_uppercase();
+
+        if upper.starts_with("LOGIN ") {
+            write_str(&mut writer, &format!("{tag} OK LOGIN completed\r\n"));
+        } else if upper == "ID" || upper.starts_with("ID ") {
+            write_str(
+                &mut writer,
+                &format!("* ID (\"name\" \"mock\")\r\n{tag} OK ID completed\r\n"),
+            );
+        } else if upper.starts_with("LIST") {
+            let guard = script.lock().unwrap();
+            for folder in &guard.folders {
+                let name = if folder.quote_names {
+                    format!("\"{}\"", folder.name.replace('"', "\\\""))
+                } else {
+                    folder.name.clone()
+                };
+                write_str(
+                    &mut writer,
+                    &format!("* LIST (\\HasNoChildren) \"/\" {name}\r\n"),
+                );
+            }
+            drop(guard);
+            write_str(&mut writer, &format!("{tag} OK LIST completed\r\n"));
+        } else if upper.starts_with("SELECT ") {
+            let name = command_mailbox(&rest["SELECT ".len()..]);
+            let guard = script.lock().unwrap();
+            match guard
+                .folders
+                .iter()
+                .position(|f| f.name.eq_ignore_ascii_case(&name))
+            {
+                Some(idx) => {
+                    selected = Some(idx);
+                    let folder = &guard.folders[idx];
+                    write_str(
+                        &mut writer,
+                        &format!("* {} EXISTS\r\n", folder.messages.len()),
+                    );
+                    write_str(
+                        &mut writer,
+                        &format!("* OK [UIDVALIDITY {}] UIDs valid\r\n", folder.uid_validity),
+                    );
+                    write_str(
+                        &mut writer,
+                        &format!("{tag} OK [READ-WRITE] SELECT completed\r\n"),
+                    );
+                }
+                None => write_str(&mut writer, &format!("{tag} NO no such mailbox\r\n")),
+            }
+        } else if upper.starts_with("UID SEARCH") {
+            let uids = {
+                let guard = script.lock().unwrap();
+                compute_search(&guard.folders, selected, &rest)
+            };
+            let list = uids
+                .iter()
+                .map(|uid| uid.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            write_str(&mut writer, &format!("* SEARCH {list}\r\n"));
+            write_str(&mut writer, &format!("{tag} OK SEARCH completed\r\n"));
+        } else if upper.starts_with("UID FETCH") {
+            let set_text = rest.split_whitespace().nth(2).unwrap_or("");
+            let requested: Vec<u32> = set_text
+                .split(',')
+                .filter_map(|part| part.parse::<u32>().ok())
+                .collect();
+            let guard = script.lock().unwrap();
+            if let Some(idx) = selected {
+                let folder = &guard.folders[idx];
+                for uid in &requested {
+                    let Some(pos) = folder.messages.iter().position(|m| m.uid == *uid) else {
+                        continue;
+                    };
+                    let message = &folder.messages[pos];
+                    let seq = pos + 1;
+                    if folder.fail_fetch.contains(uid) {
+                        // 有 UID/FLAGS 但没有 literal：模拟该封下载/解析失败
+                        write_str(
+                            &mut writer,
+                            &format!("* {seq} FETCH (UID {uid} FLAGS ())\r\n"),
+                        );
+                        continue;
+                    }
+                    let mut flags = Vec::new();
+                    if message.seen {
+                        flags.push("\\Seen");
+                    }
+                    if message.flagged {
+                        flags.push("\\Flagged");
+                    }
+                    let flag_text = flags.join(" ");
+                    let header = format!(
+                        "* {seq} FETCH (UID {uid} FLAGS ({flag_text}) BODY[] {{{}}}\r\n",
+                        message.raw.len()
+                    );
+                    write_str(&mut writer, &header);
+                    let _ = writer.write_all(&message.raw);
+                    let _ = writer.write_all(b")\r\n");
+                    let _ = writer.flush();
+                }
+            }
+            drop(guard);
+            write_str(&mut writer, &format!("{tag} OK FETCH completed\r\n"));
+        } else if upper.starts_with("LOGOUT") {
+            write_str(
+                &mut writer,
+                &format!("* BYE bye\r\n{tag} OK LOGOUT completed\r\n"),
+            );
+            break;
+        } else {
+            write_str(&mut writer, &format!("{tag} BAD unknown command\r\n"));
+        }
+    }
+}
+
+/// 建一个带 imap 账户的测试 AppState。
+fn setup_state() -> (Arc<AppState>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = AppState::new(dir.path()).expect("app state");
+    (state, dir)
+}
+
+fn insert_imap_account(state: &AppState, email: &str) -> i64 {
+    let conn = state.db.lock().unwrap();
+    let input = AccountInput {
+        email_address: email.to_string(),
+        display_name: None,
+        protocol: "imap".to_string(),
+        incoming_host: Some("127.0.0.1".to_string()),
+        incoming_port: Some(993),
+        incoming_ssl: false,
+        outgoing_host: None,
+        outgoing_port: None,
+        outgoing_ssl: true,
+        username: Some(email.to_string()),
+        password: None,
+        is_active: true,
+    };
+    queries::create_account(&conn, &input, None).expect("create account")
+}
+
+fn config_for(mock: &MockImap, email: &str) -> ConnectionConfig {
+    ConnectionConfig {
+        host: "127.0.0.1".to_string(),
+        port: mock.port(),
+        ssl: false,
+        allow_plain: true,
+        username: email.to_string(),
+        password: "secret".to_string(),
+    }
+}
+
+fn message_count(state: &AppState, account_id: i64) -> i64 {
+    let conn = state.db.lock().unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE account_id = ?1",
+        [account_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn mock_server_smoke_syncs_messages() {
+    let (state, _dir) = setup_state();
+    let account_id = insert_imap_account(&state, "smoke@example.com");
+    let mock = MockImap::start(vec![MockFolder {
+        name: "INBOX".to_string(),
+        uid_validity: 1,
+        messages: vec![mock_message(1), mock_message(2), mock_message(3)],
+        fail_fetch: Vec::new(),
+        quote_names: true,
+    }]);
+
+    let config = config_for(&mock, "smoke@example.com");
+    let mut progress = |_processed: i64, _total: i64| {};
+    let report = sync_with_config(&state, account_id, &config, &mut progress).expect("sync");
+
+    assert_eq!(report.folders, 1, "errors: {:?}", report.errors);
+    assert_eq!(report.inserted, 3, "errors: {:?}", report.errors);
+    assert_eq!(message_count(&state, account_id), 3);
+}
+
+fn folder_id_for(state: &AppState, account_id: i64, remote: &str) -> i64 {
+    let conn = state.db.lock().unwrap();
+    conn.query_row(
+        "SELECT id FROM folders WHERE account_id = ?1 AND remote_path = ?2",
+        rusqlite::params![account_id, remote],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn sync_last_uid(state: &AppState, account_id: i64, folder_id: i64) -> Option<i64> {
+    let conn = state.db.lock().unwrap();
+    let (last, _validity) = queries::get_sync_state(&conn, account_id, folder_id).unwrap();
+    last
+}
+
+fn one_inbox(messages: Vec<MockMessage>, uid_validity: u32) -> Vec<MockFolder> {
+    vec![MockFolder {
+        name: "INBOX".to_string(),
+        uid_validity,
+        messages,
+        fail_fetch: Vec::new(),
+        quote_names: true,
+    }]
+}
+
+/// UIDVALIDITY 变化（服务器重新编号）后，当次就应该清空并从头重拉，
+/// 而不是把本地邮件删了却一封也拉不回来。
+#[test]
+fn uid_validity_change_resyncs_in_same_run() {
+    let (state, _dir) = setup_state();
+    let account_id = insert_imap_account(&state, "validity@example.com");
+    let mock = MockImap::start(one_inbox(
+        vec![mock_message(1), mock_message(2), mock_message(3)],
+        100,
+    ));
+    let config = config_for(&mock, "validity@example.com");
+    let mut progress = |_p: i64, _t: i64| {};
+
+    let first = sync_with_config(&state, account_id, &config, &mut progress).expect("first sync");
+    assert_eq!(first.inserted, 3, "errors: {:?}", first.errors);
+    let folder_id = folder_id_for(&state, account_id, "INBOX");
+    assert_eq!(sync_last_uid(&state, account_id, folder_id), Some(3));
+
+    // 服务器重新编号：UIDVALIDITY 变化，邮件重新从 1 开始
+    mock.with_script(|script| {
+        script.folders[0].uid_validity = 200;
+    });
+
+    let second = sync_with_config(&state, account_id, &config, &mut progress).expect("second sync");
+    assert_eq!(
+        message_count(&state, account_id),
+        3,
+        "重新编号后应在本轮就重新拉回全部邮件; errors: {:?}",
+        second.errors
+    );
+    assert_eq!(second.inserted, 3, "errors: {:?}", second.errors);
+    assert_eq!(sync_last_uid(&state, account_id, folder_id), Some(3));
+}
+
+/// 某封下载失败时，进度不能越过它；下一次同步要把失败的那封（及之后的）补拉回来。
+#[test]
+fn failed_fetch_does_not_advance_progress_and_retries() {
+    let (state, _dir) = setup_state();
+    let account_id = insert_imap_account(&state, "retry@example.com");
+    let mut folders = one_inbox(
+        vec![mock_message(1), mock_message(2), mock_message(3)],
+        1,
+    );
+    folders[0].fail_fetch = vec![2];
+    let mock = MockImap::start(folders);
+    let config = config_for(&mock, "retry@example.com");
+    let mut progress = |_p: i64, _t: i64| {};
+
+    let first = sync_with_config(&state, account_id, &config, &mut progress).expect("first sync");
+    let folder_id = folder_id_for(&state, account_id, "INBOX");
+    assert!(first.failed >= 1, "应记录下载失败: {:?}", first);
+    assert_eq!(
+        sync_last_uid(&state, account_id, folder_id),
+        Some(1),
+        "进度必须停在失败那封之前"
+    );
+
+    // 第二次下载恢复正常
+    mock.with_script(|script| {
+        script.folders[0].fail_fetch.clear();
+    });
+    let second = sync_with_config(&state, account_id, &config, &mut progress).expect("second sync");
+    assert_eq!(
+        message_count(&state, account_id),
+        3,
+        "失败的那封应在下一轮补拉回来; errors: {:?}",
+        second.errors
+    );
+    assert_eq!(sync_last_uid(&state, account_id, folder_id), Some(3));
+}
+
+/// 没有新邮件时，不应重复下载最后一封（`n:*` 语义会把它返回）。
+#[test]
+fn does_not_redownload_last_message_when_nothing_new() {
+    let (state, _dir) = setup_state();
+    let account_id = insert_imap_account(&state, "idle@example.com");
+    let mock = MockImap::start(one_inbox(
+        vec![mock_message(1), mock_message(2), mock_message(3)],
+        1,
+    ));
+    let config = config_for(&mock, "idle@example.com");
+    let mut progress = |_p: i64, _t: i64| {};
+
+    let first = sync_with_config(&state, account_id, &config, &mut progress).expect("first sync");
+    assert_eq!(first.inserted, 3);
+
+    let second = sync_with_config(&state, account_id, &config, &mut progress).expect("second sync");
+    assert_eq!(second.fetched, 0, "不应重复拉取: {:?}", second);
+    assert_eq!(second.skipped, 0, "不应出现被去重跳过: {:?}", second);
+    assert_eq!(message_count(&state, account_id), 3);
+}
 }

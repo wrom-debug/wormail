@@ -1755,6 +1755,33 @@ async fn apply_backup(app: &TestApp, token: &str) -> Value {
     value
 }
 
+#[tokio::test]
+async fn large_backup_upload_is_not_rejected_by_body_limit() {
+    // 回归：备份上传曾继承全局 64MB body limit，1.3G 这类大备份上传会被 413 拒绝，
+    // 前端表现为「无法读取备份」。这里发一个刚超过 64MB 的请求体，确认不再撞上限。
+    // 内容不是合法 SQLite，所以预期是业务层的 400，而不是 413。
+    let app = new_app();
+    let size = 64 * 1024 * 1024 + 64 * 1024;
+    let payload = vec![0u8; size];
+    let (status, value) = send_multipart(
+        &app,
+        "/api/import/backup/inspect",
+        vec![("file".to_string(), Some("big.db".to_string()), payload)],
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "大备份不应再被 body limit 拒绝: {value}"
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "非 SQLite 文件应是业务层 400: {value}");
+    let message = value["error"].as_str().unwrap_or_default();
+    assert!(
+        !message.contains("length limit") && !message.contains("Payload Too Large"),
+        "不应出现 body limit 报错: {message}"
+    );
+}
+
 async fn account_emails(app: &TestApp) -> Vec<String> {
     let (_, accounts) = send(app, "GET", "/api/accounts", None).await;
     accounts

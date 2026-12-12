@@ -4,7 +4,7 @@
 ; 也可以在有 Inno Setup 的 Windows 上直接编译本文件（缺省参数见下）。
 
 #ifndef AppVersion
-  #define AppVersion "1.2.5"
+  #define AppVersion "1.2.6"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\stage"
@@ -56,8 +56,8 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "立即启动 {#AppName}"; Flags: nowait postinstall skipifsilent
@@ -69,6 +69,95 @@ Filename: "taskkill.exe"; Parameters: "/IM {#AppExeName} /F"; Flags: runhidden; 
 [Code]
 var
   KeepLocalData: Boolean;
+  ConfiguredDataDir: String;
+  DataDirPage: TInputQueryWizardPage;
+
+{ 校验数据目录：绝对路径、非用户主目录、可创建且可写 }
+function ValidateDataDir(Dir: String; var Reason: String): Boolean;
+var
+  Probe: String;
+begin
+  Dir := Trim(Dir);
+  Reason := '';
+  Result := False;
+  if Dir = '' then
+  begin
+    Reason := '数据目录不能为空。';
+    Exit;
+  end;
+  { 必须是绝对路径：C:\ 开头或 UNC \\ 开头 }
+  if (Length(Dir) <= 3) or
+     ((Copy(Dir, 2, 1) <> ':') and (Copy(Dir, 1, 2) <> '\\')) then
+  begin
+    Reason := '请填写绝对路径，例如 ' + ExpandConstant('{localappdata}') + '\wormail';
+    Exit;
+  end;
+  if SameText(Dir, ExpandConstant('{userprofile}')) then
+  begin
+    Reason := '不能把用户主目录直接作为数据目录。';
+    Exit;
+  end;
+  if not ForceDirectories(Dir) then
+  begin
+    Reason := '无法创建该目录，请换一个位置。';
+    Exit;
+  end;
+  Probe := Dir;
+  if Copy(Probe, Length(Probe), 1) <> '\' then
+    Probe := Probe + '\';
+  Probe := Probe + '.wormail-write-test';
+  if not SaveStringToFile(Probe, '1', False) then
+  begin
+    Reason := '该目录不可写（可能需要管理员权限），请换一个可写目录。';
+    Exit;
+  end;
+  DeleteFile(Probe);
+  Result := True;
+end;
+
+procedure InitializeWizard;
+begin
+  DataDirPage := CreateInputQueryPage(wpSelectDir,
+    '数据目录', '选择邮件与数据的存放位置',
+    '邮件、账户、密码、日志都会保存在这里。直接使用默认值即可，也可以改到 D 盘等可写位置。');
+  DataDirPage.Add('数据目录：', False);
+  DataDirPage.Values[0] := ExpandConstant('{localappdata}\wormail');
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Reason: String;
+begin
+  Result := True;
+  if (DataDirPage <> nil) and (CurPageID = DataDirPage.ID) then
+  begin
+    if not ValidateDataDir(DataDirPage.Values[0], Reason) then
+    begin
+      MsgBox(Reason, mbError, MB_OK);
+      Result := False;
+    end;
+  end;
+end;
+
+{ 文件安装完后：写入 config.json（安装器只做一次，运行时以 config 为准）
+  并把选定的数据目录镜像到 HKCU，供卸载时安全定位（避免读 UTF-8 路径乱码） }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  DataDir: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if DataDirPage <> nil then
+      DataDir := Trim(DataDirPage.Values[0])
+    else
+      DataDir := ExpandConstant('{localappdata}\wormail');
+    RegWriteStringValue(HKCU, 'Software\wormail', 'DataDir', DataDir);
+    Exec(ExpandConstant('{app}\wormail.exe'),
+      '--init-config --data-dir "' + DataDir + '" --install-dir "' + ExpandConstant('{app}') + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -222,6 +311,10 @@ function InitializeUninstall(): Boolean;
 begin
   KeepLocalData := True;  { 默认保留 }
 
+  { 优先用安装时镜像的数据目录；没有则用默认位置 }
+  if not RegQueryStringValue(HKCU, 'Software\wormail', 'DataDir', ConfiguredDataDir) then
+    ConfiguredDataDir := ExpandConstant('{localappdata}\wormail');
+
   { 静默卸载不弹界面，按默认「保留数据」处理 }
   if UninstallSilent then
   begin
@@ -246,7 +339,7 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  AppDataDir, UserDataDir, ConfigDir, Locations: String;
+  DataDir, DefaultDataDir, ConfigDir, Locations: String;
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
@@ -254,24 +347,43 @@ begin
   if KeepLocalData then
     Exit;
 
-  { 数据可能在两个地方：安装目录\data（便携模式）或 %LOCALAPPDATA%\wormail }
-  AppDataDir := ExpandConstant('{app}\data');
-  UserDataDir := ExpandConstant('{localappdata}\wormail');
+  DefaultDataDir := ExpandConstant('{localappdata}\wormail');
   ConfigDir := ExpandConstant('{userappdata}\wormail');
+  DataDir := ConfiguredDataDir;
 
-  DelTree(AppDataDir, True, True, True);
-  DelTree(UserDataDir, True, True, True);
+  { 配置目录（config.json）直接删除 }
   DelTree(ConfigDir, True, True, True);
 
-  if DirExists(AppDataDir) or DirExists(UserDataDir) then
+  Locations := '';
+  { 数据目录：危险路径拒绝，且只删“看起来是 wormail 数据”的目录 }
+  if DataDir <> '' then
   begin
-    Locations := '';
-    if DirExists(AppDataDir) then
-      Locations := Locations + '  ' + AppDataDir + #13#10;
-    if DirExists(UserDataDir) then
-      Locations := Locations + '  ' + UserDataDir + #13#10;
-    MsgBox(
-      '部分数据目录未能删除（可能仍被占用）：' + #13#10 + Locations,
-      mbError, MB_OK);
+    if (Length(DataDir) <= 3) or
+       SameText(DataDir, ExpandConstant('{userprofile}')) or
+       SameText(DataDir, ExpandConstant('{app}')) or
+       SameText(DataDir, ExpandConstant('{localappdata}')) or
+       SameText(DataDir, ExpandConstant('{userappdata}')) then
+    begin
+      Locations := Locations + '  ' + DataDir + '（危险路径，已跳过）' + #13#10;
+    end
+    else if DirExists(DataDir) then
+    begin
+      if FileExists(DataDir + '\wormail.db') or FileExists(DataDir + '\crypto.key') then
+        DelTree(DataDir, True, True, True)
+      else
+        Locations := Locations + '  ' + DataDir + '（不是 wormail 数据，已跳过）' + #13#10;
+    end;
   end;
+
+  { 默认位置（若与自定义位置不同）也清理 }
+  if not SameText(DataDir, DefaultDataDir) then
+    DelTree(DefaultDataDir, True, True, True);
+
+  RegDeleteKey(HKCU, 'Software\wormail');
+
+  Locations := Locations;
+  if (Locations <> '') or DirExists(ConfigDir) then
+    MsgBox(
+      '部分数据目录未能删除（可能仍被占用或不是 wormail 数据）：' + #13#10 + Locations,
+      mbError, MB_OK);
 end;

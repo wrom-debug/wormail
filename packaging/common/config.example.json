@@ -1,4 +1,5 @@
 {
   "bind": "127.0.0.1:8765",
+  "data_dir": "C:\\Users\\你的用户名\\AppData\\Local\\wormail",
   "open_browser": true
 }

@@ -152,8 +152,99 @@ fn init_logging(data_dir: &Path) -> LogTarget {
     target
 }
 
+/// 安装器/卸载器调用的命令行子命令。返回 Some(退出码) 表示处理完直接退出。
+///
+/// 打包后是 windows_subsystem = "windows"，没有控制台，println/eprintln 可能不可用，
+/// 因此输出优先写到 `--out <文件>`，控制台输出只做 best-effort。
+fn handle_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return None;
+    }
+
+    let value_after = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1).cloned())
+    };
+    let out_file = value_after("--out");
+    let emit = |text: &str| {
+        if let Some(path) = &out_file {
+            let _ = std::fs::write(path, text);
+        } else {
+            let _ = writeln!(std::io::stderr(), "{text}");
+        }
+    };
+
+    if args.iter().any(|arg| arg == "--check-data-dir") {
+        let Some(dir) = value_after("--check-data-dir") else {
+            emit("用法: wormail --check-data-dir <绝对路径>");
+            return Some(2);
+        };
+        return Some(match config::validate_data_dir(Path::new(&dir)) {
+            Ok(()) => {
+                emit("");
+                0
+            }
+            Err(err) => {
+                emit(&err);
+                1
+            }
+        });
+    }
+
+    if args.iter().any(|arg| arg == "--print-data-dir") {
+        let cfg = Config::load();
+        let path = cfg.data_dir.to_string_lossy().to_string();
+        if let Some(out) = &out_file {
+            let _ = std::fs::write(out, &path);
+        } else {
+            let _ = writeln!(std::io::stdout(), "{path}");
+        }
+        return Some(0);
+    }
+
+    if args.iter().any(|arg| arg == "--init-config") {
+        let Some(data_dir) = value_after("--data-dir") else {
+            emit("用法: wormail --init-config --data-dir <绝对路径> [--install-dir <绝对路径>]");
+            return Some(2);
+        };
+        let data_dir = PathBuf::from(data_dir);
+        if let Err(err) = config::validate_data_dir(&data_dir) {
+            emit(&err);
+            return Some(1);
+        }
+        let install_dir = value_after("--install-dir")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let config_path = config::platform_config_dir().join(config::CONFIG_FILE);
+        return Some(
+            match config::write_initial_config(&config_path, &data_dir, &install_dir) {
+                Ok(()) => {
+                    emit("");
+                    0
+                }
+                Err(err) => {
+                    emit(&format!("写入配置失败: {err:#}"));
+                    1
+                }
+            },
+        );
+    }
+
+    None
+}
+
 #[tokio::main]
 async fn main() {
+    if let Some(code) = handle_cli() {
+        std::process::exit(code);
+    }
     // 开机自启动（托盘勾选后由注册表拉起）时不自动打开浏览器
     let autostart = std::env::args().any(|arg| arg == "--autostart");
     let config = Config::load();
@@ -190,14 +281,8 @@ async fn run(config: Config, autostart: bool, log: &LogTarget) -> Result<()> {
     if autostart {
         tracing::info!("由开机自启动拉起，不自动打开浏览器");
     }
-    if config.legacy_data_dir {
-        tracing::info!("检测到旧版 ./data 目录，继续使用它以保留原有数据");
-    }
     if config.portable_data_dir {
-        tracing::info!("便携模式：数据目录与程序放在一起（{}）", config.data_dir.display());
-    }
-    if let Some(reason) = &config.data_dir_fallback {
-        tracing::warn!("{reason}：{}", config.data_dir.display());
+        tracing::info!("便携模式：配置与数据都在程序目录（{}）", config.install_dir.display());
     }
     tracing::info!(
         "数据目录: {}（监听: {}，日志: {}）",
@@ -205,6 +290,31 @@ async fn run(config: Config, autostart: bool, log: &LogTarget) -> Result<()> {
         config.bind,
         log.path.display()
     );
+
+    if let Err(err) = config::ensure_initial_config(&config) {
+        tracing::warn!("初始化配置文件失败（数据仍可正常使用）: {err:#}");
+    }
+
+    // 双保险的另一半：安装器校验过，运行时再校验一次（权限可能被改/盘可能只读）。
+    if let Err(reason) = config::validate_data_dir(&config.data_dir) {
+        let mode_hint = if config.portable_data_dir {
+            "（便携版）"
+        } else {
+            ""
+        };
+        let message = format!(
+            "{reason}\n\n请编辑配置文件{mode_hint}：\n{}\n\n把 \"data_dir\" 改成一个可写目录（或删除该字段使用默认目录），保存后重启 wormail。",
+            config.config_path.display()
+        );
+        return Err(anyhow!(message));
+    }
+
+    if !config::config_dir_writable(&config.config_path) {
+        tracing::warn!(
+            "配置目录不可写（{}）：托盘修改监听地址等设置将无法保存",
+            config.config_path.display()
+        );
+    }
 
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("无法创建数据目录 {}", config.data_dir.display()))?;

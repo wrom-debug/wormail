@@ -34,7 +34,7 @@ run)
 	docker exec -it --workdir /work wormail-dev bash -lc "$*"
 	;;
 serve)
-	docker exec -d wormail-dev bash -lc 'cd /work && WORMAIL_OPEN_BROWSER=0 nohup ./target/debug/wormail >> data/server.log 2>&1 &'
+	docker exec -d wormail-dev bash -lc 'cd /work && WORMAIL_OPEN_BROWSER=0 WORMAIL_DATA=/work/data nohup ./target/debug/wormail >> data/server.log 2>&1 &'
 	echo "已启动，访问 http://127.0.0.1:8765"
 	;;
 logs)

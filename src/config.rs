@@ -1,11 +1,12 @@
 //! 运行配置：监听地址、数据目录、是否自动开浏览器。
 //!
-//! 取值优先级：
-//! **环境变量 > 配置文件 > 旧版 `./data` > 程序所在目录下的 `data` > 平台默认目录**。
+//! 两种运行形态：
+//! - **便携版**：exe 同目录存在 `config.json` → 配置、数据（`<exe目录>\data`）都在 exe 旁边。
+//! - **安装版**：配置固定在平台配置目录（Windows `%APPDATA%\wormail`），数据默认在平台数据目录
+//!   （Windows `%LOCALAPPDATA%\wormail`），可被 config.json 的绝对 `data_dir` 覆盖。
 //!
-//! 也就是说：便携版会把数据放在安装目录旁边（`<安装目录>\data`）；
-//! 如果安装目录不可写（例如装在 `C:\Program Files` 且不是管理员运行），
-//! 自动退到 `%LOCALAPPDATA%\wormail`，并在日志里说明原因。
+//! 优先级：**环境变量 `WORMAIL_DATA` > 便携标记 > config.json 的 `data_dir` > 平台默认目录**。
+//! 不再按“当前工作目录”猜 `./data`；所有相对路径都相对 exe 目录解析。
 
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -14,10 +15,10 @@ use serde_json::Value;
 
 /// 默认监听地址：只对本机开放。
 pub const DEFAULT_BIND: &str = "127.0.0.1:8765";
-/// 配置文件名（放在平台配置目录里）。
+/// 配置文件名（安装版在平台配置目录，便携版在 exe 同目录）。
 pub const CONFIG_FILE: &str = "config.json";
-/// 旧版本使用的工作目录数据目录名。
-const LEGACY_DATA_DIR: &str = "data";
+/// 便携版默认的数据子目录名。
+const DATA_DIR_NAME: &str = "data";
 
 /// 数据目录最终来自哪一级配置（用来说明「为什么是这个目录」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,13 +27,9 @@ pub enum DataDirSource {
     Env,
     /// config.json 的 data_dir
     ConfigFile,
-    /// 旧版工作目录下的 ./data
-    Legacy,
-    /// 用户目录里的旧库（1.2.0 及更早的位置，升级保留）
-    UserLegacy,
-    /// 程序所在目录下的 data（便携）
+    /// 便携模式（exe 同目录的 data）
     Portable,
-    /// 平台默认目录
+    /// 平台默认数据目录
     #[default]
     Platform,
 }
@@ -42,8 +39,6 @@ impl DataDirSource {
         match self {
             DataDirSource::Env => "环境变量 WORMAIL_DATA",
             DataDirSource::ConfigFile => "配置文件 data_dir",
-            DataDirSource::Legacy => "旧版 ./data",
-            DataDirSource::UserLegacy => "用户目录旧库（升级保留）",
             DataDirSource::Portable => "便携（程序所在目录）",
             DataDirSource::Platform => "平台默认目录",
         }
@@ -58,14 +53,12 @@ pub struct Config {
     pub open_browser: bool,
     /// 实际读取的配置文件路径（可能不存在）
     pub config_path: PathBuf,
-    /// 数据目录是否来自旧版 `./data`（用于日志提示）
-    pub legacy_data_dir: bool,
-    /// 数据目录是否放在程序所在目录旁边（便携模式）
+    /// 便携模式：exe 同目录有 config.json，配置与数据都放在 exe 旁边
     pub portable_data_dir: bool,
-    /// 为什么没能把数据放在安装目录（不可写时给出原因）
-    pub data_dir_fallback: Option<String>,
     /// 数据目录来源
     pub data_dir_source: DataDirSource,
+    /// 程序所在目录（安装器/提示信息用）
+    pub install_dir: PathBuf,
 }
 
 impl Config {
@@ -75,7 +68,17 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let config_path = platform_config_dir().join(CONFIG_FILE);
+        let install_dir = program_dir()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        // 便携标记：exe 同目录存在 config.json
+        let portable = install_dir.join(CONFIG_FILE).exists();
+        let config_path = if portable {
+            install_dir.join(CONFIG_FILE)
+        } else {
+            platform_config_dir().join(CONFIG_FILE)
+        };
+
         let file: Value = std::fs::read_to_string(&config_path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
@@ -93,53 +96,43 @@ impl Config {
             .or_else(|| file_str("bind"))
             .unwrap_or_else(|| DEFAULT_BIND.to_string());
 
-        // 配置文件里的相对路径按「配置文件所在目录」解析，环境变量的相对路径按当前目录解析
-        let mut portable_data_dir = false;
-        let mut data_dir_fallback = None;
-        let mut data_dir_source = DataDirSource::Platform;
-        let (data_dir, legacy_data_dir) = if let Some(dir) = env_non_empty("WORMAIL_DATA") {
-            data_dir_source = DataDirSource::Env;
-            (PathBuf::from(dir), false)
-        } else if let Some(dir) = file_str("data_dir") {
-            data_dir_source = DataDirSource::ConfigFile;
-            let path = PathBuf::from(dir);
-            let path = if path.is_absolute() {
+        // 环境变量的相对路径按 exe 目录解析，保证从快捷方式/自启动启动时也稳定。
+        let base_dir = install_dir.clone();
+        let resolve_env_path = move |value: String| -> PathBuf {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
                 path
             } else {
-                config_path.parent().unwrap_or(Path::new(".")).join(path)
-            };
-            (path, false)
-        } else if Path::new(LEGACY_DATA_DIR).is_dir() {
-            data_dir_source = DataDirSource::Legacy;
-            (PathBuf::from(LEGACY_DATA_DIR), true)
-        } else {
-            let platform = platform_data_dir();
-            if platform.join("wormail.db").exists() {
-                data_dir_source = DataDirSource::UserLegacy;
-                // 老版本（1.2.0 及更早）把数据放在用户目录：继续用，避免升级后
-                // 看起来「邮件全没了」。想搬去安装目录可以手动移动或改 data_dir。
-                (platform, false)
-            } else {
-                // 优先把数据放在程序旁边（安装目录下的 data）；装在 Program Files
-                // 这类不可写位置时自动退到用户目录
-                match program_dir() {
-                    Some(dir) => {
-                        let candidate = dir.join(LEGACY_DATA_DIR);
-                        if is_writable_dir(&candidate) {
-                            portable_data_dir = true;
-                            data_dir_source = DataDirSource::Portable;
-                            (candidate, false)
-                        } else {
-                            data_dir_fallback = Some(format!(
-                                "程序目录 {} 不可写（可能需要管理员权限），数据改放用户目录",
-                                dir.display()
-                            ));
-                            (platform, false)
-                        }
-                    }
-                    None => (platform, false),
-                }
+                base_dir.join(path)
             }
+        };
+        // config.json 里的相对路径按 config 文件所在目录解析。
+        let config_parent = config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| install_dir.clone());
+        let resolve_config_path = move |value: String| -> PathBuf {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                config_parent.join(path)
+            }
+        };
+
+        let data_dir_source;
+        let data_dir = if let Some(dir) = env_non_empty("WORMAIL_DATA") {
+            data_dir_source = DataDirSource::Env;
+            resolve_env_path(dir)
+        } else if let Some(dir) = file_str("data_dir") {
+            data_dir_source = DataDirSource::ConfigFile;
+            resolve_config_path(dir)
+        } else if portable {
+            data_dir_source = DataDirSource::Portable;
+            install_dir.join(DATA_DIR_NAME)
+        } else {
+            data_dir_source = DataDirSource::Platform;
+            platform_data_dir()
         };
 
         let open_browser = env_non_empty("WORMAIL_OPEN_BROWSER")
@@ -152,10 +145,9 @@ impl Config {
             data_dir,
             open_browser,
             config_path,
-            legacy_data_dir,
-            portable_data_dir,
-            data_dir_fallback,
+            portable_data_dir: portable,
             data_dir_source,
+            install_dir,
         }
     }
 }
@@ -180,6 +172,101 @@ fn is_writable_dir(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// 校验数据目录是否可用：绝对路径、非磁盘根/用户主目录、能创建且可写。
+/// 安装器通过 `--check-data-dir` 调用它，运行时启动前也会再调一次（双保险）。
+pub fn validate_data_dir(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("数据目录为空".to_string());
+    }
+    if !path.is_absolute() {
+        return Err(format!("数据目录必须是绝对路径：{}", path.display()));
+    }
+    // 磁盘根目录（如 C:\ 或 /）没有父目录
+    if path.parent().is_none() {
+        return Err(format!("不能把数据目录设为磁盘根目录：{}", path.display()));
+    }
+    if let Some(home) = home_dir() {
+        if path == home {
+            return Err(format!("不能把数据目录设为用户主目录：{}", path.display()));
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_dir() {
+            return Err(format!("数据目录路径已被文件占用：{}", path.display()));
+        }
+    }
+    if !is_writable_dir(path) {
+        return Err(format!(
+            "数据目录不可写：{}（请换一个可写目录，或修改配置里的 data_dir）",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// 配置目录是否可写（保存监听地址等设置时需要）。
+pub fn config_dir_writable(config_path: &Path) -> bool {
+    match config_path.parent() {
+        Some(dir) => is_writable_dir(dir),
+        None => false,
+    }
+}
+
+/// 写一份初始 config.json：只在字段缺失时补写，保留已有的 bind / open_browser / data_dir。
+/// 安装器（`--init-config`）和首次运行都会用到。
+pub fn write_initial_config(
+    config_path: &Path,
+    data_dir: &Path,
+    install_dir: &Path,
+) -> anyhow::Result<()> {
+    let mut value: Value = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object
+            .entry("data_dir")
+            .or_insert_with(|| Value::String(data_dir.to_string_lossy().to_string()));
+        object
+            .entry("install_dir")
+            .or_insert_with(|| Value::String(install_dir.to_string_lossy().to_string()));
+        object.insert(
+            "version".to_string(),
+            Value::String(env!("CARGO_PKG_VERSION").to_string()),
+        );
+    }
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(config_path, serde_json::to_vec_pretty(&value)?)?;
+    Ok(())
+}
+
+/// 首次运行兜底：安装版 config 缺失/损坏时生成默认配置；便携版不改动用户文件。
+pub fn ensure_initial_config(config: &Config) -> anyhow::Result<()> {
+    if config.portable_data_dir {
+        return Ok(());
+    }
+    if config.config_path.exists() {
+        let healthy = std::fs::read_to_string(&config.config_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .map(|value| value.is_object())
+            .unwrap_or(false);
+        if healthy {
+            return Ok(());
+        }
+        let backup = config.config_path.with_extension("json.bad");
+        let _ = std::fs::rename(&config.config_path, &backup);
+        tracing::warn!(
+            "配置文件损坏，已备份到 {}，将重新生成默认配置",
+            backup.display()
+        );
+    }
+    write_initial_config(&config.config_path, &config.data_dir, &config.install_dir)
 }
 
 /// 把监听地址写回配置文件（保留其它字段）。
@@ -315,7 +402,7 @@ pub fn platform_data_dir() -> PathBuf {
             .unwrap_or_else(|| PathBuf::from(".wormail-data"))
     } else if cfg!(target_os = "macos") {
         home_dir()
-            .map(|home| home.join("Library/Application Support/wormail"))
+            .map(|home| home.join("Library/Application Support/wormail/data"))
             .unwrap_or_else(|| PathBuf::from(".wormail-data"))
     } else {
         env_path("XDG_DATA_HOME")
@@ -378,5 +465,23 @@ mod tests {
         let config = platform_config_dir();
         assert!(!data.as_os_str().is_empty());
         assert!(!config.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn validate_data_dir_accepts_writable_absolute_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested/data");
+        assert!(validate_data_dir(&target).is_ok());
+        assert!(target.is_dir());
+    }
+
+    #[test]
+    fn validate_data_dir_rejects_relative_and_file() {
+        assert!(validate_data_dir(Path::new("relative/data")).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validate_data_dir(&file).is_err());
     }
 }
