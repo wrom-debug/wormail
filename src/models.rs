@@ -117,6 +117,13 @@ pub struct MessageSummary {
     pub has_attachments: bool,
     pub is_read: bool,
     pub is_starred: bool,
+    /// 搜索结果分组用（普通列表为 None，不输出）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +162,9 @@ pub struct MessageQuery {
     pub page_size: Option<i64>,
     #[serde(default)]
     pub search: Option<String>,
+    /// 搜索范围：folder / account / all（默认按传入的 folder_id/account_id 推断）
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

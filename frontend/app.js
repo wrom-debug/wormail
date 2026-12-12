@@ -12,6 +12,11 @@ const state = {
   pageSize: 50,
   total: 0,
   search: '',
+  scope: (() => {
+    try { return localStorage.getItem('wormail.searchScope') || 'folder'; }
+    catch (_) { return 'folder'; }
+  })(),
+  collapsedGroups: new Set(),
   folderAction: null,
   accountEdit: null,
   importTaskId: null,
@@ -529,13 +534,25 @@ function openFolderDialog(mode, account, target) {
 // ---------------------------------------------------------------- 邮件列表
 
 async function loadMessages() {
-  if (!state.currentFolderId) { renderList(); return; }
+  const wantsSearch = Boolean(state.search);
+  if (!state.currentFolderId && !wantsSearch) { renderList(); return; }
   const params = new URLSearchParams({
-    folder_id: state.currentFolderId,
     page: state.page,
     page_size: state.pageSize,
   });
-  if (state.search) params.set('search', state.search);
+  if (wantsSearch) {
+    params.set('search', state.search);
+    let scope = state.scope;
+    if (scope === 'folder' && !state.currentFolderId) {
+      scope = state.currentAccountId ? 'account' : 'all';
+    }
+    if (scope === 'account' && !state.currentAccountId) scope = 'all';
+    params.set('scope', scope);
+    if (scope === 'folder') params.set('folder_id', state.currentFolderId);
+    else if (scope === 'account') params.set('account_id', state.currentAccountId);
+  } else {
+    params.set('folder_id', state.currentFolderId);
+  }
   try {
     const page = await api(`/api/messages?${params}`);
     state.total = page.total;
@@ -549,7 +566,7 @@ function renderList(items = []) {
   list.replaceChildren();
   footer.replaceChildren();
 
-  if (!state.currentFolderId) {
+  if (!state.currentFolderId && !state.search) {
     list.append(el('div', { class: 'list-empty' }, '先选择一个文件夹'));
     return;
   }
@@ -557,7 +574,35 @@ function renderList(items = []) {
     list.append(el('div', { class: 'list-empty' }, state.search ? '没有匹配的邮件' : '这个文件夹还没有邮件，试试「导入 .eml」。'));
   }
 
+  let lastGroup = null;
+  let currentBody = list;
   for (const msg of items) {
+    if (state.search && state.scope !== 'folder') {
+      const key = `${msg.account_id || 0}:${msg.folder_id}`;
+      if (key !== lastGroup) {
+        lastGroup = key;
+        const label = [msg.account_email, msg.folder_name].filter(Boolean).join(' · ') || '未分组';
+        const collapsed = state.collapsedGroups.has(key);
+        const group = el('div', { class: 'search-group' + (collapsed ? ' collapsed' : '') });
+        const header = el('div', {
+          class: 'list-group',
+          title: collapsed ? '展开分组' : '收起分组',
+          onclick: () => {
+            const nowCollapsed = group.classList.toggle('collapsed');
+            if (nowCollapsed) state.collapsedGroups.add(key);
+            else state.collapsedGroups.delete(key);
+            header.title = nowCollapsed ? '展开分组' : '收起分组';
+          },
+        }, [
+          el('span', { class: 'group-caret' }, '▾'),
+          el('span', { class: 'group-name' }, label),
+        ]);
+        const body = el('div', { class: 'search-group-body' });
+        group.append(header, body);
+        list.append(group);
+        currentBody = body;
+      }
+    }
     const item = el('div', {
       class: 'message-item' + (msg.is_read ? '' : ' unread') + (msg.id === state.currentMessageId ? ' active' : ''),
       'data-id': String(msg.id),
@@ -581,7 +626,12 @@ function renderList(items = []) {
       ]),
       el('div', { class: 'message-snippet' }, `${fmtSize(msg.size_bytes)} · ${msg.message_id ? '' : ''}${msg.to_addrs.join(', ')}`),
     ]);
-    list.append(item);
+    currentBody.append(item);
+  }
+
+  if (state.search) {
+    footer.append(el('span', {}, `共 ${state.total} 封 · 已全部显示`));
+    return;
   }
 
   const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
@@ -2745,6 +2795,17 @@ $('search').addEventListener('input', (event) => {
     loadMessages();
   }, 300);
 });
+
+const searchScopeSelect = $('search-scope');
+if (searchScopeSelect) {
+  searchScopeSelect.value = state.scope;
+  searchScopeSelect.addEventListener('change', () => {
+    state.scope = searchScopeSelect.value;
+    try { localStorage.setItem('wormail.searchScope', state.scope); } catch (_) { /* 忽略 */ }
+    state.page = 1;
+    if (state.search) loadMessages();
+  });
+}
 
 // ---------------------------------------------------------------- 设置 / 配色
 

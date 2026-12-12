@@ -11,6 +11,11 @@
     <button id="mobile-menu" class="ghost mobile-only" title="打开账户 / 文件夹" aria-label="打开账户 / 文件夹" hidden>☰</button>
     <div class="brand">wormail</div>
     <input id="search" type="search" placeholder="搜索主题 / 发件人 / 正文…">
+    <select id="search-scope" title="搜索范围（文件夹 / 账户 / 全部）" aria-label="搜索范围">
+      <option value="folder">文件夹</option>
+      <option value="account">账户</option>
+      <option value="all">全部</option>
+    </select>
     <div class="actions">
       <button id="btn-settings">设置</button>
       <button id="btn-accounts" class="primary">编辑用户</button>

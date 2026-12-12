@@ -31,7 +31,50 @@ pub fn open(path: &Path) -> Result<Connection> {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     queries::ensure_default_folders(&conn)?;
+    ensure_fts(&conn)?;
     Ok(conn)
+}
+
+/// 全文索引版本；改变索引结构/分词方式时递增，启动会自动重建。
+const FTS_VERSION: &str = "trigram-1";
+
+fn fts_disabled() -> bool {
+    matches!(
+        std::env::var("WORMAIL_DISABLE_FTS").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    )
+}
+
+/// 确保 FTS 索引与当前数据一致：首次/版本变化时重建一次。
+fn ensure_fts(conn: &Connection) -> Result<()> {
+    if fts_disabled() {
+        tracing::info!("WORMAIL_DISABLE_FTS 已设置：跳过全文索引重建");
+        return Ok(());
+    }
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'fts_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if current.as_deref() == Some(FTS_VERSION) {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('fts_version', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [FTS_VERSION],
+    )?;
+    tracing::info!(
+        "全文索引已重建（{} 封，{} ms）",
+        conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0),
+        started.elapsed().as_millis()
+    );
+    Ok(())
 }
 
 /// 彻底删除所有被标记为 `is_deleted = 1` 的历史软删除邮件。

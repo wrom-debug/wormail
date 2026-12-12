@@ -414,16 +414,322 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary>
         has_attachments: row.get::<_, i64>(9)? != 0,
         is_read: row.get::<_, i64>(10)? != 0,
         is_starred: row.get::<_, i64>(11)? != 0,
+        account_id: None,
+        account_email: None,
+        folder_name: None,
     })
 }
 
 const SUMMARY_COLS: &str = "id, folder_id, message_id, subject, from_addr, from_name, to_addrs, \
      date_sent, size_bytes, has_attachments, is_read, is_starred";
 
+const SUMMARY_COLS_M: &str = "m.id, m.folder_id, m.message_id, m.subject, m.from_addr, m.from_name, m.to_addrs, \
+     m.date_sent, m.size_bytes, m.has_attachments, m.is_read, m.is_starred";
+
+fn search_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
+    let to_addrs: Option<String> = row.get(6)?;
+    Ok(MessageSummary {
+        id: row.get(0)?,
+        folder_id: row.get(1)?,
+        message_id: row.get(2)?,
+        subject: row.get(3)?,
+        from_addr: row.get(4)?,
+        from_name: row.get(5)?,
+        to_addrs: addrs_from_json(to_addrs.as_deref()),
+        date_sent: row.get(7)?,
+        size_bytes: row.get(8)?,
+        has_attachments: row.get::<_, i64>(9)? != 0,
+        is_read: row.get::<_, i64>(10)? != 0,
+        is_starred: row.get::<_, i64>(11)? != 0,
+        account_id: row.get(12)?,
+        account_email: row.get(13)?,
+        folder_name: row.get(14)?,
+    })
+}
+
+fn fts_disabled() -> bool {
+    matches!(
+        std::env::var("WORMAIL_DISABLE_FTS").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    )
+}
+
+fn fts_table_exists(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .unwrap_or(false)
+}
+
+fn resolve_scope(q: &MessageQuery) -> &'static str {
+    match q.scope.as_deref() {
+        Some("folder") => "folder",
+        Some("account") => "account",
+        Some("all") => "all",
+        _ => {
+            if q.folder_id.is_some() {
+                "folder"
+            } else if q.account_id.is_some() {
+                "account"
+            } else {
+                "all"
+            }
+        }
+    }
+}
+
+fn push_scope_filter(
+    clauses: &mut Vec<String>,
+    bindings: &mut Vec<Value>,
+    scope: &str,
+    q: &MessageQuery,
+) -> Result<()> {
+    clauses.push("m.is_deleted = 0".to_string());
+    match scope {
+        "folder" => {
+            let folder_id = q
+                .folder_id
+                .ok_or_else(|| anyhow!("当前文件夹范围需要 folder_id"))?;
+            bindings.push(Value::Integer(folder_id));
+            clauses.push(format!("m.folder_id = ?{}", bindings.len()));
+        }
+        "account" => {
+            let account_id = q
+                .account_id
+                .ok_or_else(|| anyhow!("当前账户范围需要 account_id"))?;
+            bindings.push(Value::Integer(account_id));
+            clauses.push(format!("m.account_id = ?{}", bindings.len()));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+enum SearchTerm {
+    Include(String),
+    Exclude(String),
+}
+
+fn parse_search_terms(search: &str) -> Vec<SearchTerm> {
+    let mut terms = Vec::new();
+    for raw in search.split_whitespace() {
+        let (exclude, body) = match raw.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
+        };
+        let body = body.trim().trim_matches('"').trim_end_matches('*');
+        if body.is_empty() {
+            continue;
+        }
+        terms.push(if exclude {
+            SearchTerm::Exclude(body.to_string())
+        } else {
+            SearchTerm::Include(body.to_string())
+        });
+    }
+    terms
+}
+
+fn like_term_clause(term: &str, bindings: &mut Vec<Value>, negate: bool) -> String {
+    let pattern = Value::Text(format!("%{}%", term));
+    let start = bindings.len() + 1;
+    bindings.push(pattern.clone());
+    bindings.push(pattern.clone());
+    bindings.push(pattern.clone());
+    bindings.push(pattern);
+    let clause = format!(
+        "(m.subject LIKE ?{start} OR m.from_addr LIKE ?{} OR m.from_name LIKE ?{} OR m.body_text LIKE ?{})",
+        start + 1,
+        start + 2,
+        start + 3
+    );
+    if negate {
+        format!("NOT {clause}")
+    } else {
+        clause
+    }
+}
+
+fn fts_match_expr(long_terms: &[String], long_excludes: &[String]) -> Option<String> {
+    let quote = |term: &str| format!("\"{}\"", term.replace('"', "\"\""));
+    if long_terms.is_empty() {
+        return None;
+    }
+    let mut expr = long_terms
+        .iter()
+        .map(|term| quote(term))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    for term in long_excludes {
+        expr.push_str(" NOT ");
+        expr.push_str(&quote(term));
+    }
+    Some(expr)
+}
+
+fn list_messages_fts(
+    conn: &Connection,
+    q: &MessageQuery,
+    scope: &str,
+    terms: &[SearchTerm],
+    page: i64,
+    page_size: i64,
+    paginate: bool,
+) -> Result<Option<MessagePage>> {
+    if fts_disabled() || !fts_table_exists(conn) {
+        return Ok(None);
+    }
+
+    let mut long_terms = Vec::new();
+    let mut long_excludes = Vec::new();
+    let mut short_terms = Vec::new();
+    let mut short_excludes = Vec::new();
+    for term in terms {
+        match term {
+            SearchTerm::Include(text) => {
+                if text.chars().count() >= 3 {
+                    long_terms.push(text.clone());
+                } else {
+                    short_terms.push(text.clone());
+                }
+            }
+            SearchTerm::Exclude(text) => {
+                if text.chars().count() >= 3 {
+                    long_excludes.push(text.clone());
+                } else {
+                    short_excludes.push(text.clone());
+                }
+            }
+        }
+    }
+    let Some(match_expr) = fts_match_expr(&long_terms, &long_excludes) else {
+        return Ok(None);
+    };
+
+    let mut clauses: Vec<String> = Vec::new();
+    // 第一个绑定留给 MATCH，后续索引从 ?2 开始
+    let mut bindings: Vec<Value> = vec![Value::Text(match_expr)];
+    push_scope_filter(&mut clauses, &mut bindings, scope, q)?;
+    for term in &short_terms {
+        clauses.push(like_term_clause(term, &mut bindings, false));
+    }
+    for term in &short_excludes {
+        clauses.push(like_term_clause(term, &mut bindings, true));
+    }
+    let where_sql = clauses.join(" AND ");
+    let from_sql = "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid \
+                    LEFT JOIN accounts a ON a.id = m.account_id \
+                    LEFT JOIN folders f ON f.id = m.folder_id";
+
+    let count_sql = format!("SELECT COUNT(*) {from_sql} WHERE messages_fts MATCH ?1 AND {where_sql}");
+    let total: i64 =
+        conn.query_row(&count_sql, params_from_iter(bindings.iter()), |r| r.get(0))?;
+
+    let mut list_bindings = bindings.clone();
+    let base_sql = format!(
+        "SELECT {SUMMARY_COLS_M}, m.account_id, a.email_address, f.name {from_sql} \
+         WHERE messages_fts MATCH ?1 AND {where_sql} \
+         ORDER BY m.account_id, m.folder_id, bm25(messages_fts, 3.0, 2.0, 2.0, 1.0)"
+    );
+    let list_sql = if paginate {
+        list_bindings.push(Value::Integer(page_size));
+        list_bindings.push(Value::Integer((page - 1) * page_size));
+        format!(
+            "{base_sql} LIMIT ?{} OFFSET ?{}",
+            list_bindings.len() - 1,
+            list_bindings.len()
+        )
+    } else {
+        base_sql
+    };
+    let mut stmt = conn.prepare(&list_sql)?;
+    let items = stmt
+        .query_map(params_from_iter(list_bindings.iter()), search_summary_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(Some(MessagePage {
+        page_size: if paginate { page_size } else { items.len() as i64 },
+        items,
+        total,
+        page: if paginate { page } else { 1 },
+    }))
+}
+
+fn list_messages_like(
+    conn: &Connection,
+    q: &MessageQuery,
+    scope: &str,
+    terms: &[SearchTerm],
+    page: i64,
+    page_size: i64,
+    paginate: bool,
+) -> Result<MessagePage> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bindings: Vec<Value> = Vec::new();
+    push_scope_filter(&mut clauses, &mut bindings, scope, q)?;
+    for term in terms {
+        match term {
+            SearchTerm::Include(text) => clauses.push(like_term_clause(text, &mut bindings, false)),
+            SearchTerm::Exclude(text) => clauses.push(like_term_clause(text, &mut bindings, true)),
+        }
+    }
+    let where_sql = clauses.join(" AND ");
+    let from_sql = "FROM messages m \
+                    LEFT JOIN accounts a ON a.id = m.account_id \
+                    LEFT JOIN folders f ON f.id = m.folder_id";
+
+    let count_sql = format!("SELECT COUNT(*) FROM messages m WHERE {where_sql}");
+    let total: i64 =
+        conn.query_row(&count_sql, params_from_iter(bindings.iter()), |r| r.get(0))?;
+
+    let mut list_bindings = bindings.clone();
+    let base_sql = format!(
+        "SELECT {SUMMARY_COLS_M}, m.account_id, a.email_address, f.name {from_sql} \
+         WHERE {where_sql} \
+         ORDER BY m.account_id, m.folder_id, COALESCE(m.date_sent, 0) DESC, m.id DESC"
+    );
+    let list_sql = if paginate {
+        list_bindings.push(Value::Integer(page_size));
+        list_bindings.push(Value::Integer((page - 1) * page_size));
+        format!(
+            "{base_sql} LIMIT ?{} OFFSET ?{}",
+            list_bindings.len() - 1,
+            list_bindings.len()
+        )
+    } else {
+        base_sql
+    };
+    let mut stmt = conn.prepare(&list_sql)?;
+    let items = stmt
+        .query_map(params_from_iter(list_bindings.iter()), search_summary_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(MessagePage {
+        page_size: if paginate { page_size } else { items.len() as i64 },
+        items,
+        total,
+        page: if paginate { page } else { 1 },
+    })
+}
+
 pub fn list_messages(conn: &Connection, q: &MessageQuery) -> Result<MessagePage> {
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(1, 500);
 
+    // 有搜索词：先尝试 FTS，短词/不可用时回退 LIKE
+    if let Some(search) = q.search.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let terms = parse_search_terms(search);
+        let scope = resolve_scope(q);
+        if let Some(result) = list_messages_fts(conn, q, scope, &terms, page, page_size, false)? {
+            return Ok(result);
+        }
+        return list_messages_like(conn, q, scope, &terms, page, page_size, false);
+    }
+
+    // 无搜索词：保持原有列表行为
     let mut clauses: Vec<String> = vec!["is_deleted = 0".to_string()];
     let mut bindings: Vec<Value> = Vec::new();
 
@@ -434,14 +740,6 @@ pub fn list_messages(conn: &Connection, q: &MessageQuery) -> Result<MessagePage>
     if let Some(folder_id) = q.folder_id {
         bindings.push(Value::Integer(folder_id));
         clauses.push(format!("folder_id = ?{}", bindings.len()));
-    }
-    if let Some(search) = q.search.as_ref().filter(|s| !s.trim().is_empty()) {
-        bindings.push(Value::Text(format!("%{}%", search.trim())));
-        let idx = bindings.len();
-        clauses.push(format!(
-            "(COALESCE(subject,'') LIKE ?{idx} OR COALESCE(from_addr,'') LIKE ?{idx} \
-              OR COALESCE(from_name,'') LIKE ?{idx} OR COALESCE(body_text,'') LIKE ?{idx})"
-        ));
     }
     let where_sql = clauses.join(" AND ");
 

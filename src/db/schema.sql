@@ -134,3 +134,28 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     user_agent      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_expire ON auth_sessions(expires_at);
+
+-- ------------------------------- 全文搜索（本地 FTS5） -------------------------------
+-- 外部内容表：只建索引，不重复存正文；trigram 让中英文都能做子串匹配。
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    subject, from_addr, from_name, body_text,
+    content='messages', content_rowid='id', tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, subject, from_addr, from_name, body_text)
+    VALUES (new.id, new.subject, new.from_addr, new.from_name, new.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, from_name, body_text)
+    VALUES ('delete', old.id, old.subject, old.from_addr, old.from_name, old.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_au
+AFTER UPDATE OF subject, from_addr, from_name, body_text ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, from_name, body_text)
+    VALUES ('delete', old.id, old.subject, old.from_addr, old.from_name, old.body_text);
+    INSERT INTO messages_fts(rowid, subject, from_addr, from_name, body_text)
+    VALUES (new.id, new.subject, new.from_addr, new.from_name, new.body_text);
+END;
