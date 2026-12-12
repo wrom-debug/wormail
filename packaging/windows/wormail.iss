@@ -379,7 +379,7 @@ begin
   if not SameText(DataDir, DefaultDataDir) then
     DelTree(DefaultDataDir, True, True, True);
 
-  RegDeleteKey(HKCU, 'Software\wormail');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\wormail');
 
   Locations := Locations;
   if (Locations <> '') or DirExists(ConfigDir) then
