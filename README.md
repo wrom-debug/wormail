@@ -247,4 +247,11 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 - 安装包未做代码签名，首次运行会有 SmartScreen 提示
 - 配置文件中的 `data_dir` 若为自定义路径，卸载程序无法自动识别，需要手动处理
 - 搜索目前一次返回全部结果，不进行分页
-- 本项目暂无开源许可证文件，默认保留所有权利
+
+---
+
+## 许可证
+
+本项目使用 [GNU General Public License v3.0](LICENSE)（GPL-3.0）开源许可证。
+
+你可以自由使用、修改和分发本项目，但分发衍生作品时需同样以 GPL-3.0 开源，并保留许可证与版权声明。
