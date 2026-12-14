@@ -48,7 +48,7 @@ pub async fn get(State(state): State<SharedState>) -> ApiResult<Json<serde_json:
         .collect();
 
     Ok(Json(serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": env!("WORMAIL_VERSION"),
         "platform": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         "mode": mode,
         "exe_path": exe_path,

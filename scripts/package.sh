@@ -37,9 +37,14 @@ for arg in "$@"; do
 	esac
 done
 
-version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+# 优先读根目录 VERSION（支持四位热修版本如 1.2.7.1），没有则回退 Cargo.toml
+if [ -s VERSION ]; then
+	version=$(tr -d '[:space:]' < VERSION)
+else
+	version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+fi
 [ -n "$version" ] || {
-	echo "无法从 Cargo.toml 读取版本号" >&2
+	echo "无法读取版本号（VERSION / Cargo.toml）" >&2
 	exit 1
 }
 

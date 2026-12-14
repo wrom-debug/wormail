@@ -152,6 +152,27 @@ fn results_are_grouped_by_account_then_folder_and_carry_names() {
 }
 
 #[test]
+fn results_are_ordered_by_date_desc_within_folder() {
+    let (state, _dir) = setup();
+    let account = add_account(&state, "a@example.com");
+    let folder = add_folder(&state, account, "收件箱");
+    // uid 同时作为 date_sent：3 最新，1 最旧
+    add_msg(&state, account, folder, 1, "keyword", "x@example.com", "keyword old");
+    add_msg(&state, account, folder, 2, "keyword", "x@example.com", "keyword mid");
+    add_msg(&state, account, folder, 3, "keyword", "x@example.com", "keyword new");
+
+    // FTS 路径（>=3 字符）
+    let page = search(&state, query("keyword", "folder", Some(account), Some(folder)));
+    let dates: Vec<i64> = page.items.iter().map(|m| m.date_sent.unwrap()).collect();
+    assert_eq!(dates, vec![3, 2, 1], "组内应按时间从新到旧排序");
+
+    // LIKE 回退路径（短词）
+    let page = search(&state, query("ke", "folder", Some(account), Some(folder)));
+    let dates: Vec<i64> = page.items.iter().map(|m| m.date_sent.unwrap()).collect();
+    assert_eq!(dates, vec![3, 2, 1], "回退路径组内也应按时间从新到旧排序");
+}
+
+#[test]
 fn exclude_term_and_triggers_work() {
     let (state, _dir) = setup();
     let account = add_account(&state, "a@example.com");

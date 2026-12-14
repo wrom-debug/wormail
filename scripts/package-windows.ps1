@@ -22,9 +22,14 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
-$verLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1
-if (-not $verLine) { throw '无法从 Cargo.toml 读取版本号' }
-$ver = $verLine.Matches[0].Groups[1].Value
+# 优先读根目录 VERSION（支持四位热修版本如 1.2.7.1），没有则回退 Cargo.toml
+if ((Test-Path 'VERSION') -and (Get-Content 'VERSION' -Raw).Trim()) {
+    $ver = (Get-Content 'VERSION' -Raw).Trim()
+} else {
+    $verLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1
+    if (-not $verLine) { throw '无法读取版本号（VERSION / Cargo.toml）' }
+    $ver = $verLine.Matches[0].Groups[1].Value
+}
 Write-Host "版本：$ver"
 
 if (-not $SkipBuild) {

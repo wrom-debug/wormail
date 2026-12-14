@@ -23,9 +23,13 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1
-          if (-not $line) { throw "无法从 Cargo.toml 读取版本号" }
-          $ver = $line.Matches[0].Groups[1].Value
+          if ((Test-Path 'VERSION') -and (Get-Content 'VERSION' -Raw).Trim()) {
+            $ver = (Get-Content 'VERSION' -Raw).Trim()
+          } else {
+            $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1
+            if (-not $line) { throw "无法读取版本号（VERSION / Cargo.toml）" }
+            $ver = $line.Matches[0].Groups[1].Value
+          }
           "version=$ver" >> $env:GITHUB_OUTPUT
           Write-Host "版本：$ver"
 

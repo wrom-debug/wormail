@@ -2117,7 +2117,7 @@ async fn config_endpoint_reports_paths_and_sources() {
         value["log_path"].as_str().unwrap_or_default().ends_with("server.log"),
         "{value}"
     );
-    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["version"], env!("WORMAIL_VERSION"));
     assert!(value["bind"].as_str().unwrap_or_default().contains(':'));
     assert!(value["lan_ips"].is_array(), "{value}");
     assert!(value["platform"].as_str().unwrap_or_default().len() > 0);

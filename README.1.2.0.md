@@ -1,6 +1,13 @@
-# wormail v1.2.7
+# wormail v1.2.7.1
 
 本地优先的多账户邮件客户端：Rust 后端 + 浏览器前端，单个可执行文件，数据全部存在本地 SQLite。
+
+## v1.2.7.1 更新摘要
+
+- **搜索排序简化**
+  - 搜索结果仍按「账户 → 文件夹」分组，组内改为按邮件时间从新到旧排序（不再使用 bm25 相关度）
+  - 全文搜索（FTS）与短词回退（LIKE）两条路径排序规则统一
+  - 无 `date_sent` 的邮件作为最旧处理，并按 `id` 倒序兜底
 
 ## v1.2.7 更新摘要
 
@@ -8,7 +15,7 @@
   - 搜索主题 / 发件人地址 / 发件人显示名 / 纯文本正文；中英文子串匹配（trigram）
   - 2 字中文（如「发票」）自动回退 LIKE，结果仍然正确
   - 搜索栏旁新增范围切换：当前文件夹 / 当前账户 / 全部账户（默认当前文件夹，选择记忆）
-  - 结果按「账户 → 文件夹」分组，组内按相关度（bm25）；分组标题可折叠
+  - 结果按「账户 → 文件夹」分组，组内按时间从新到旧排序；分组标题可折叠
   - 搜索时不分页，一次显示全部结果
   - 索引启动时自动建立/重建；`WORMAIL_DISABLE_FTS=1` 可关闭
 - **界面修复**
@@ -501,7 +508,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 3. 邮件规则 / 过滤器（自动归档、标记）
 4. 通讯录 vCard 导入导出 【暂无计划做】
 5. 备份加密口令（导出时设密码，带钥匙加密备份）【不计划做】
-6. **待办：所有配置强制放到安装目录**（用户 2026-12 决定先用便携版，暂不实施）
+6. **待办：所有配置强制放到安装目录**（用户 2026-12 决定先用便携版，暂不实施）【1.2.7已经做好了】
    - 目标：`config.json`、数据、日志全部在 `<安装目录>` 下，设置页「当前配置」收敛成固定几条路径
    - 三种候选方案
      - 1）严格便携：安装目录不可写（如 Program Files 且非管理员）就拒绝启动并提示换目录
@@ -514,10 +521,10 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 ## 八、开发约定
 
-- 发版走 GitHub Actions，不在本地交叉编译：改 `Cargo.toml` 与 `packaging/windows/wormail.iss` 的版本号 → 提交 → `git tag -f vX.Y.Z` → push main 与 tag（触发 `.github/workflows/windows-installer.yml`）→ `gh run watch` → `gh run download -n wormail-windows-installer` → `gh release create` 附上 setup.exe 与便携 zip
+- 发版走 GitHub Actions，不在本地交叉编译：改根目录 `VERSION`（打包/安装包/界面显示版本号，支持 `1.2.7.1` 这类四位热修版本；Cargo.toml 必须保持合法三段 semver）与 `packaging/windows/wormail.iss` 的默认版本号 → 提交 → `git tag -f vX.Y.Z` → push main 与 tag（触发 `.github/workflows/windows-installer.yml`）→ `gh run watch` → `gh run download -n wormail-windows-installer` → `gh release create` 附上 setup.exe 与便携 zip
 - 未经用户明确同意，不自动提交、不发版、不重新出包（本地 build/test 用于验证除外）
 - 本地开发/测试环境：docker 容器 `wormail-dev`，`./dev.sh run cargo test`
 
 ---
 
-*文档版本：v1.2.7*
+*文档版本：v1.2.7.1*

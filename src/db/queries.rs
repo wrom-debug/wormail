@@ -632,7 +632,7 @@ fn list_messages_fts(
     let base_sql = format!(
         "SELECT {SUMMARY_COLS_M}, m.account_id, a.email_address, f.name {from_sql} \
          WHERE messages_fts MATCH ?1 AND {where_sql} \
-         ORDER BY m.account_id, m.folder_id, bm25(messages_fts, 3.0, 2.0, 2.0, 1.0)"
+         ORDER BY m.account_id, m.folder_id, COALESCE(m.date_sent, 0) DESC, m.id DESC"
     );
     let list_sql = if paginate {
         list_bindings.push(Value::Integer(page_size));

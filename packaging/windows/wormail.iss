@@ -1,10 +1,10 @@
 ﻿; wormail Windows 安装包 —— Inno Setup 6 脚本
 ; 由 .github/workflows/windows-installer.yml 调用：
-;   ISCC.exe /DAppVersion=1.2.7 /DStageDir=<绝对路径> /DOutputDir=<绝对路径> packaging\windows\wormail.iss
+;   ISCC.exe /DAppVersion=1.2.7.1 /DStageDir=<绝对路径> /DOutputDir=<绝对路径> packaging\windows\wormail.iss
 ; 也可以在有 Inno Setup 的 Windows 上直接编译本文件（缺省参数见下）。
 
 #ifndef AppVersion
-  #define AppVersion "1.2.7"
+  #define AppVersion "1.2.7.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\stage"

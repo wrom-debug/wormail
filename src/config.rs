@@ -235,7 +235,7 @@ pub fn write_initial_config(
             .or_insert_with(|| Value::String(install_dir.to_string_lossy().to_string()));
         object.insert(
             "version".to_string(),
-            Value::String(env!("CARGO_PKG_VERSION").to_string()),
+            Value::String(env!("WORMAIL_VERSION").to_string()),
         );
     }
     if let Some(parent) = config_path.parent() {
