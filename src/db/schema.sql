@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(account_id, folder_id, date_sent DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_account_date ON messages(account_id, date_sent DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(account_id, from_addr);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_list ON messages(folder_id, is_deleted, date_sent DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS attachments (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

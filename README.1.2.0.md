@@ -1,6 +1,13 @@
-# wormail v1.2.7.1
+# wormail v1.2.8
 
 本地优先的多账户邮件客户端：Rust 后端 + 浏览器前端，单个可执行文件，数据全部存在本地 SQLite。
+
+## v1.2.8 更新摘要
+
+- **邮件列表加载提速**
+  - 为 `messages` 表新增 `(folder_id, is_deleted, date_sent DESC, id DESC)` 复合索引，打开文件夹时可直接按时间倒序取当前页，不再扫描/排序整个文件夹的邮件
+  - 列表与搜索排序去掉 `COALESCE(date_sent, 0)`（`DESC` 本身已将空时间排最后），语义不变，查询计划可直接走索引
+  - 1000+ 封的大文件夹打开与翻页明显更流畅
 
 ## v1.2.7.1 更新摘要
 
@@ -527,4 +534,4 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 ---
 
-*文档版本：v1.2.7.1*
+*文档版本：v1.2.8*

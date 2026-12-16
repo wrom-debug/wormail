@@ -632,7 +632,7 @@ fn list_messages_fts(
     let base_sql = format!(
         "SELECT {SUMMARY_COLS_M}, m.account_id, a.email_address, f.name {from_sql} \
          WHERE messages_fts MATCH ?1 AND {where_sql} \
-         ORDER BY m.account_id, m.folder_id, COALESCE(m.date_sent, 0) DESC, m.id DESC"
+         ORDER BY m.account_id, m.folder_id, m.date_sent DESC, m.id DESC"
     );
     let list_sql = if paginate {
         list_bindings.push(Value::Integer(page_size));
@@ -689,7 +689,7 @@ fn list_messages_like(
     let base_sql = format!(
         "SELECT {SUMMARY_COLS_M}, m.account_id, a.email_address, f.name {from_sql} \
          WHERE {where_sql} \
-         ORDER BY m.account_id, m.folder_id, COALESCE(m.date_sent, 0) DESC, m.id DESC"
+         ORDER BY m.account_id, m.folder_id, m.date_sent DESC, m.id DESC"
     );
     let list_sql = if paginate {
         list_bindings.push(Value::Integer(page_size));
@@ -752,7 +752,7 @@ pub fn list_messages(conn: &Connection, q: &MessageQuery) -> Result<MessagePage>
     list_bindings.push(Value::Integer((page - 1) * page_size));
     let list_sql = format!(
         "SELECT {SUMMARY_COLS} FROM messages WHERE {where_sql} \
-         ORDER BY COALESCE(date_sent, 0) DESC, id DESC LIMIT ?{} OFFSET ?{}",
+         ORDER BY date_sent DESC, id DESC LIMIT ?{} OFFSET ?{}",
         list_bindings.len() - 1,
         list_bindings.len()
     );
