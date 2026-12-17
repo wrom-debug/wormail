@@ -382,6 +382,76 @@ pub fn insert_message(conn: &Connection, m: &NewMessage) -> Result<i64> {
     Ok(id)
 }
 
+/// 原地更新一封草稿（保持同一条记录，不新增）。
+pub fn update_draft_message(conn: &Connection, id: i64, m: &NewMessage) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE messages SET folder_id = ?2, message_id = ?3, subject = ?4, from_addr = ?5,
+            from_name = ?6, to_addrs = ?7, cc_addrs = ?8, bcc_addrs = ?9, date_sent = ?10,
+            date_received = ?11, body_text = ?12, body_html = ?13, raw_content = ?14,
+            size_bytes = ?15, has_attachments = ?16, is_read = ?17, is_starred = ?18,
+            is_draft = ?19
+         WHERE id = ?1 AND account_id = ?20 AND is_draft = 1",
+        params![
+            id,
+            m.folder_id,
+            m.message_id,
+            m.subject,
+            m.from_addr,
+            m.from_name,
+            m.to_addrs,
+            m.cc_addrs,
+            m.bcc_addrs,
+            m.date_sent,
+            m.date_received,
+            m.body_text,
+            m.body_html,
+            m.raw_content,
+            m.size_bytes,
+            m.has_attachments as i64,
+            m.is_read as i64,
+            m.is_starred as i64,
+            m.is_draft as i64,
+            m.account_id,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn update_message_uid(conn: &Connection, id: i64, uid: Option<i64>) -> Result<()> {
+    conn.execute("UPDATE messages SET uid = ?2 WHERE id = ?1", params![id, uid])?;
+    Ok(())
+}
+
+pub fn delete_attachments_for_message(conn: &Connection, message_id: i64) -> Result<()> {
+    conn.execute("DELETE FROM attachments WHERE message_id = ?1", [message_id])?;
+    Ok(())
+}
+
+/// 邮件所属账户/文件夹/草稿标记/远端 UID/文件夹类型/远端路径。
+pub fn message_mailbox_meta(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<(i64, i64, bool, Option<i64>, String, Option<String>)>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT m.account_id, m.folder_id, m.is_draft, m.uid, f.type, f.remote_path
+             FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?)
+}
+
 pub fn insert_attachment(
     conn: &Connection,
     message_id: i64,
@@ -414,6 +484,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary>
         has_attachments: row.get::<_, i64>(9)? != 0,
         is_read: row.get::<_, i64>(10)? != 0,
         is_starred: row.get::<_, i64>(11)? != 0,
+        is_draft: row.get::<_, i64>(12)? != 0,
         account_id: None,
         account_email: None,
         folder_name: None,
@@ -421,10 +492,10 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary>
 }
 
 const SUMMARY_COLS: &str = "id, folder_id, message_id, subject, from_addr, from_name, to_addrs, \
-     date_sent, size_bytes, has_attachments, is_read, is_starred";
+     date_sent, size_bytes, has_attachments, is_read, is_starred, is_draft";
 
 const SUMMARY_COLS_M: &str = "m.id, m.folder_id, m.message_id, m.subject, m.from_addr, m.from_name, m.to_addrs, \
-     m.date_sent, m.size_bytes, m.has_attachments, m.is_read, m.is_starred";
+     m.date_sent, m.size_bytes, m.has_attachments, m.is_read, m.is_starred, m.is_draft";
 
 fn search_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
     let to_addrs: Option<String> = row.get(6)?;
@@ -441,9 +512,10 @@ fn search_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageS
         has_attachments: row.get::<_, i64>(9)? != 0,
         is_read: row.get::<_, i64>(10)? != 0,
         is_starred: row.get::<_, i64>(11)? != 0,
-        account_id: row.get(12)?,
-        account_email: row.get(13)?,
-        folder_name: row.get(14)?,
+        is_draft: row.get::<_, i64>(12)? != 0,
+        account_id: row.get(13)?,
+        account_email: row.get(14)?,
+        folder_name: row.get(15)?,
     })
 }
 
@@ -790,22 +862,23 @@ pub fn list_attachments(conn: &Connection, message_id: i64) -> Result<Vec<Attach
 
 pub fn get_message_detail(conn: &Connection, id: i64) -> Result<Option<MessageDetail>> {
     let sql = format!(
-        "SELECT {SUMMARY_COLS}, cc_addrs, bcc_addrs, date_received, body_text, body_html, source
+        "SELECT {SUMMARY_COLS}, cc_addrs, bcc_addrs, date_received, body_text, body_html, source, account_id
          FROM messages WHERE id = ?1 AND is_deleted = 0"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query_map([id], |row| {
-        let summary = summary_from_row(row)?;
-        let cc: Option<String> = row.get(12)?;
-        let bcc: Option<String> = row.get(13)?;
+        let mut summary = summary_from_row(row)?;
+        summary.account_id = Some(row.get(19)?);
+        let cc: Option<String> = row.get(13)?;
+        let bcc: Option<String> = row.get(14)?;
         Ok(MessageDetail {
             summary,
             cc_addrs: addrs_from_json(cc.as_deref()),
             bcc_addrs: addrs_from_json(bcc.as_deref()),
-            date_received: row.get(14)?,
-            body_text: row.get(15)?,
-            body_html: row.get(16)?,
-            source: row.get(17)?,
+            date_received: row.get(15)?,
+            body_text: row.get(16)?,
+            body_html: row.get(17)?,
+            source: row.get(18)?,
             attachments: Vec::new(),
         })
     })?;

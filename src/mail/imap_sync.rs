@@ -383,6 +383,31 @@ impl Imap {
         self.read_reply(&tag)
     }
 
+    /// APPEND 一封邮件到指定邮箱，返回服务器返回的 APPENDUID（若有）。
+    fn append(&mut self, mailbox: &str, flags: Option<&str>, raw: &[u8]) -> Result<CommandResult> {
+        self.tag += 1;
+        let tag = format!("a{}", self.tag);
+        let flag_part = match flags {
+            Some(f) if !f.trim().is_empty() => format!(" ({})", f.trim()),
+            _ => String::new(),
+        };
+        let line = format!(
+            "{tag} APPEND {}{} {{{}}}",
+            quote(mailbox),
+            flag_part,
+            raw.len()
+        );
+        self.send_line(&line)?;
+        self.wait_continuation()?;
+        {
+            let stream = self.reader.get_mut();
+            stream.write_all(raw)?;
+            stream.write_all(b"\r\n")?;
+            stream.flush()?;
+        }
+        self.read_reply(&tag)
+    }
+
     fn wait_continuation(&mut self) -> Result<()> {
         let line = self.read_line()?;
         if line.starts_with('+') {
@@ -436,6 +461,125 @@ impl Imap {
             }
         }
     }
+}
+
+fn parse_appenduid(result: &CommandResult) -> Option<i64> {
+    let mut texts = vec![result.status.as_str()];
+    texts.extend(result.untagged.iter().map(|line| line.text.as_str()));
+    for text in texts {
+        let upper = text.to_ascii_uppercase();
+        if let Some(pos) = upper.find("APPENDUID ") {
+            let rest = &text[pos + "APPENDUID ".len()..];
+            let mut parts = rest.split(|c: char| !c.is_ascii_digit());
+            let _validity = parts.find(|p| !p.is_empty());
+            if let Some(uid) = parts.find(|p| !p.is_empty()) {
+                if let Ok(uid) = uid.parse::<i64>() {
+                    return Some(uid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn list_remote_folders(session: &mut Imap) -> Result<Vec<String>> {
+    let listed = session.command("LIST \"\" \"*\"")?;
+    if !listed.status.contains(" OK") {
+        bail!("读取文件夹列表失败: {}", listed.status);
+    }
+    let mut names = Vec::new();
+    for line in &listed.untagged {
+        let upper = line.text.to_ascii_uppercase();
+        if !upper.starts_with("* LIST") {
+            continue;
+        }
+        let flags = upper
+            .find('(')
+            .and_then(|start| upper.find(')').map(|end| upper[start..end].to_string()))
+            .unwrap_or_default();
+        if flags.contains("\\NOSELECT") {
+            continue;
+        }
+        if let Some(name) = parse_list_mailbox(&line.text, line.literal.as_deref()) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// 解析目标类型的远端邮箱路径；优先使用本地记录的 remote_path。
+fn resolve_remote_mailbox(
+    session: &mut Imap,
+    kind: &str,
+    known_remote: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(path) = known_remote.filter(|p| !p.trim().is_empty()) {
+        return Ok(Some(path.to_string()));
+    }
+    let names = list_remote_folders(session)?;
+    Ok(names
+        .into_iter()
+        .find(|name| folder_kind(&decode_mutf7(name)) == kind))
+}
+
+/// 将一封邮件追加到 IMAP 账户某类型文件夹（sent/drafts）。
+/// 找不到远端文件夹时不报错，返回 Ok(None)。
+pub fn append_to_kind(
+    account: &crate::models::Account,
+    password: &str,
+    kind: &str,
+    known_remote: Option<&str>,
+    raw: &[u8],
+    flags: Option<&str>,
+) -> Result<Option<i64>> {
+    if account.protocol != "imap" {
+        return Ok(None);
+    }
+    let config = connection_config(account, password)?;
+    let mut session = Imap::connect_and_login(&config)?;
+    let Some(mailbox) = resolve_remote_mailbox(&mut session, kind, known_remote)? else {
+        session.logout();
+        return Ok(None);
+    };
+    let result = session.append(&mailbox, flags, raw);
+    session.logout();
+    let result = result?;
+    if !result.status.contains(" OK") {
+        bail!("APPEND 到「{}」失败: {}", decode_mutf7(&mailbox), result.status);
+    }
+    Ok(parse_appenduid(&result))
+}
+
+/// 尽力删除远端某类型文件夹里的指定 UID 邮件（草稿更新/丢弃时使用）。
+pub fn delete_from_kind(
+    account: &crate::models::Account,
+    password: &str,
+    kind: &str,
+    known_remote: Option<&str>,
+    uid: i64,
+) -> Result<bool> {
+    if account.protocol != "imap" {
+        return Ok(false);
+    }
+    let config = connection_config(account, password)?;
+    let mut session = Imap::connect_and_login(&config)?;
+    let Some(mailbox) = resolve_remote_mailbox(&mut session, kind, known_remote)? else {
+        session.logout();
+        return Ok(false);
+    };
+    let selected = session.command(&format!("SELECT {}", quote(&mailbox)))?;
+    if !selected.status.contains(" OK") {
+        session.logout();
+        bail!("选择「{}」失败: {}", decode_mutf7(&mailbox), selected.status);
+    }
+    let marked = session.command(&format!("UID STORE {uid} +FLAGS (\\Deleted)"))?;
+    if !marked.status.contains(" OK") {
+        session.logout();
+        bail!("标记远端草稿 {} 删除失败: {}", uid, marked.status);
+    }
+    let _ = session.command("EXPUNGE");
+    session.logout();
+    Ok(true)
 }
 
 fn account_credentials(
@@ -953,10 +1097,11 @@ pub fn test_connection(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_mutf7, folder_kind, parse_list_mailbox, sync_with_config, ConnectionConfig, Imap,
+        decode_mutf7, folder_kind, parse_appenduid, parse_list_mailbox, sync_with_config,
+        CommandResult, ConnectionConfig, Imap,
     };
     use crate::db::queries;
-    use crate::models::AccountInput;
+    use crate::models::{addrs_to_json, AccountInput, NewMessage};
     use crate::AppState;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -1430,6 +1575,91 @@ fn message_count(state: &AppState, account_id: i64) -> i64 {
         |r| r.get(0),
     )
     .unwrap()
+}
+
+#[test]
+fn parses_appenduid_from_status_or_untagged() {
+    let result = CommandResult {
+        untagged: vec![],
+        status: "a3 OK [APPENDUID 38505 3955] APPEND completed".to_string(),
+    };
+    assert_eq!(parse_appenduid(&result), Some(3955));
+    let result = CommandResult {
+        untagged: vec![super::ResponseLine {
+            text: "* OK [APPENDUID 1 42] appended".to_string(),
+            literal: None,
+        }],
+        status: "a3 OK APPEND completed".to_string(),
+    };
+    assert_eq!(parse_appenduid(&result), Some(42));
+}
+
+#[test]
+fn local_sent_copy_with_same_message_id_is_not_duplicated_by_sync() {
+    let (state, _dir) = setup_state();
+    let account_id = insert_imap_account(&state, "sentlocal@example.com");
+    let sent_folder_id = {
+        let conn = state.db.lock().unwrap();
+        let sent_folder_id = match queries::list_folders(&conn, account_id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.kind == "sent")
+        {
+            Some(f) => f.id,
+            None => {
+                queries::create_folder(&conn, account_id, "发件箱", "sent", None, None).unwrap()
+            }
+        };
+        // 构造与 mock_message(1) 相同 Message-ID 的本地已发送副本
+        let raw = b"Message-ID: <mock-1@wormail.test>\r\nSubject: Sent copy\r\nFrom: me@example.com\r\nTo: Bob <bob@example.com>\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\n\r\nSent body\r\n".to_vec();
+        let msg = NewMessage {
+            account_id,
+            folder_id: sent_folder_id,
+            message_id: Some("msgid:mock-1@wormail.test".to_string()),
+            uid: None,
+            subject: Some("Sent copy".to_string()),
+            from_addr: Some("me@example.com".to_string()),
+            from_name: None,
+            to_addrs: addrs_to_json(&["bob@example.com".to_string()]),
+            cc_addrs: addrs_to_json(&[]),
+            bcc_addrs: addrs_to_json(&[]),
+            date_sent: Some(1),
+            date_received: Some(1),
+            body_text: Some("Sent body".to_string()),
+            body_html: None,
+            raw_content: raw.clone(),
+            size_bytes: raw.len() as i64,
+            has_attachments: false,
+            is_read: true,
+            is_starred: false,
+            is_draft: false,
+            source: "local_import".to_string(),
+        };
+        queries::insert_message(&conn, &msg).unwrap();
+        sent_folder_id
+    };
+    let mock = MockImap::start(vec![MockFolder {
+        name: "Sent".to_string(),
+        uid_validity: 1,
+        messages: vec![mock_message(1)],
+        fail_fetch: Vec::new(),
+        quote_names: true,
+    }]);
+    let config = config_for(&mock, "sentlocal@example.com");
+    let mut progress = |_p: i64, _t: i64| {};
+    let report = sync_with_config(&state, account_id, &config, &mut progress).expect("sync");
+    assert_eq!(report.inserted, 0, "不应重复插入: {:?}", report);
+    assert_eq!(report.skipped, 1, "应按 Message-ID 去重: {:?}", report);
+    assert_eq!(message_count(&state, account_id), 1);
+    let conn = state.db.lock().unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+            [sent_folder_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
 }
 
 #[test]

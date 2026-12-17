@@ -814,6 +814,125 @@ async fn save_draft_with_attachments() {
 }
 
 #[tokio::test]
+async fn saving_same_draft_updates_in_place() {
+    let app = new_app();
+    let account_id = create_account(&app, "draftedit@example.com").await;
+
+    let (status, created) = send(
+        &app,
+        "POST",
+        "/api/messages/draft",
+        Some(json!({
+            "account_id": account_id,
+            "to": "first@example.com",
+            "subject": "第一版",
+            "body": "正文 v1",
+            "attachments": [
+                { "filename": "old.txt", "content_type": "text/plain", "data": "b2xk" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let draft_id = created["draft_id"].as_i64().unwrap();
+    assert_eq!(created["created"], true);
+    let folder_id = created["folder_id"].as_i64().unwrap();
+
+    let (status, updated) = send(
+        &app,
+        "POST",
+        "/api/messages/draft",
+        Some(json!({
+            "account_id": account_id,
+            "draft_id": draft_id,
+            "to": "second@example.com",
+            "cc": "cc@example.com",
+            "subject": "第二版",
+            "body": "正文 v2",
+            "attachments": [
+                { "filename": "new.txt", "content_type": "text/plain", "data": "bmV3" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["draft_id"].as_i64().unwrap(), draft_id);
+    assert_eq!(updated["folder_id"].as_i64().unwrap(), folder_id);
+    assert_eq!(updated["created"], false);
+
+    // 草稿箱仍然只有 1 封
+    let (_, page) = send(
+        &app,
+        "GET",
+        &format!("/api/messages?folder_id={folder_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(page["total"], 1);
+    let item = &page["items"][0];
+    assert_eq!(item["subject"], "第二版");
+    assert_eq!(item["to_addrs"][0], "second@example.com");
+    assert_eq!(item["is_draft"], true);
+
+    // 附件被整体替换，且内容正确
+    let (_, attachments) = send(
+        &app,
+        "GET",
+        &format!("/api/messages/{draft_id}/attachments"),
+        None,
+    )
+    .await;
+    let list = attachments.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["filename"], "new.txt");
+    let att_id = list[0]["id"].as_i64().unwrap();
+    let (status, bytes, _) = send_raw(
+        &app,
+        &format!("/api/messages/{draft_id}/attachments/{att_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"new");
+
+    let (_, detail) = send(&app, "GET", &format!("/api/messages/{draft_id}"), None).await;
+    assert_eq!(detail["is_draft"], true);
+    assert_eq!(detail["body_text"], "正文 v2");
+}
+
+#[tokio::test]
+async fn deleting_draft_is_permanent_and_does_not_enter_trash() {
+    let app = new_app();
+    let account_id = create_account(&app, "draftdel@example.com").await;
+
+    let (status, created) = send(
+        &app,
+        "POST",
+        "/api/messages/draft",
+        Some(json!({
+            "account_id": account_id,
+            "to": "x@example.com",
+            "subject": "待删除草稿",
+            "body": "内容"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_i64().unwrap();
+
+    let (status, deleted) = send(&app, "DELETE", &format!("/api/messages/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["permanent"], true);
+    assert_eq!(deleted["discarded_draft"], true);
+
+    let (status, _) = send(&app, "GET", &format!("/api/messages/{id}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, folders) = send(&app, "GET", &format!("/api/accounts/{account_id}/folders"), None).await;
+    let trash = folders.as_array().unwrap().iter().find(|f| f["type"] == "trash").unwrap();
+    assert_eq!(trash["total_count"], 0);
+}
+
+#[tokio::test]
 async fn account_ssl_flags_are_persisted() {
     let app = new_app();
     let (status, value) = send(

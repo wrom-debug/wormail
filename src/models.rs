@@ -117,6 +117,7 @@ pub struct MessageSummary {
     pub has_attachments: bool,
     pub is_read: bool,
     pub is_starred: bool,
+    pub is_draft: bool,
     /// 搜索结果分组用（普通列表为 None，不输出）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<i64>,

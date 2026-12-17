@@ -560,6 +560,19 @@ async function loadMessages() {
   } catch (err) { toast(err.message, true); }
 }
 
+function folderTypeForMessage(msg) {
+  const accountId = (msg && msg.account_id) || state.currentAccountId;
+  const folders = state.folders[accountId] || [];
+  const folder = folders.find((item) => item.id === msg.folder_id);
+  if (folder) return folder.type;
+  if (msg.folder_id === state.currentFolderId) {
+    const current = (state.folders[state.currentAccountId] || [])
+      .find((item) => item.id === state.currentFolderId);
+    return current ? current.type : null;
+  }
+  return null;
+}
+
 function renderList(items = []) {
   const list = $('list');
   const footer = $('list-footer');
@@ -603,15 +616,25 @@ function renderList(items = []) {
         currentBody = body;
       }
     }
+    const folderType = folderTypeForMessage(msg);
+    const isDraft = Boolean(msg.is_draft) || folderType === 'drafts';
+    const isSent = folderType === 'sent';
+    const recipients = (msg.to_addrs || []).join(', ');
+    const subtitle = isDraft || isSent
+      ? `收件人: ${recipients || '(未填写)'}`
+      : (msg.from_name || msg.from_addr || '(未知发件人)');
     const item = el('div', {
       class: 'message-item' + (msg.is_read ? '' : ' unread') + (msg.id === state.currentMessageId ? ' active' : ''),
       'data-id': String(msg.id),
-      onclick: () => openMessage(msg.id),
+      onclick: () => {
+        if (isDraft) openDraftInCompose(msg.id);
+        else openMessage(msg.id);
+      },
       oncontextmenu: (event) => openMessageMenu(event, msg),
     }, [
       el('div', { class: 'message-top' }, [
         el('div', { class: 'message-subject', title: msg.subject || '(无主题)' },
-          (msg.is_starred ? '★ ' : '') + (msg.subject || '(无主题)')),
+          (msg.is_starred ? '★ ' : '') + (isDraft ? '【草稿】' : '') + (msg.subject || '(无主题)')),
         el('div', { class: 'message-right' }, [
           el('span', { class: 'message-date' }, fmtDate(msg.date_sent)),
           el('button', {
@@ -621,10 +644,10 @@ function renderList(items = []) {
         ]),
       ]),
       el('div', { class: 'message-meta' }, [
-        el('span', {}, msg.from_name || msg.from_addr || '(未知发件人)'),
+        el('span', {}, subtitle),
         msg.has_attachments ? el('span', { title: '含附件' }, '📎') : null,
       ]),
-      el('div', { class: 'message-snippet' }, `${fmtSize(msg.size_bytes)} · ${msg.message_id ? '' : ''}${msg.to_addrs.join(', ')}`),
+      el('div', { class: 'message-snippet' }, fmtSize(msg.size_bytes)),
     ]);
     currentBody.append(item);
   }
@@ -662,6 +685,10 @@ function renderList(items = []) {
 async function openMessage(id) {
   try {
     const detail = await api(`/api/messages/${id}`);
+    if (detail.is_draft) {
+      await openDraftInCompose(id, detail);
+      return;
+    }
     state.currentMessageId = id;
     renderReader(detail);
     if (isMobileLayout()) setMobileView('reader');
@@ -830,6 +857,7 @@ function openComposeWith(fields = {}) {
   } else if (fields.cursor === 'to') {
     $('cmp-to').focus();
   }
+  markComposeClean();
 }
 
 function replyToMessage(detail) {
@@ -903,6 +931,7 @@ function renderReader(detail) {
     el('div', {}, [el('b', {}, '发件人：'), `${detail.from_name ? detail.from_name + ' ' : ''}<${detail.from_addr || ''}>`]),
     el('div', {}, [el('b', {}, '收件人：'), (detail.to_addrs || []).join(', ') || '-']),
     detail.cc_addrs && detail.cc_addrs.length ? el('div', {}, [el('b', {}, '抄送：'), detail.cc_addrs.join(', ')]) : null,
+    detail.bcc_addrs && detail.bcc_addrs.length ? el('div', {}, [el('b', {}, '密送：'), detail.bcc_addrs.join(', ')]) : null,
     el('div', {}, [el('b', {}, '时间：'),
       detail.date_sent
         ? fmtFullDate(detail.date_sent)
@@ -913,16 +942,21 @@ function renderReader(detail) {
   const hasHtmlImages = Boolean(
     detail.body_html && /<img[\s>]/i.test(detail.body_html),
   );
-  const toolbar = el('div', { class: 'reader-toolbar' }, [
-    el('button', { class: 'primary', title: '回复发件人', onclick: () => replyToMessage(detail) }, '回复'),
-    el('button', { title: '转发这封邮件', onclick: () => forwardMessage(detail) }, '转发'),
-    hasHtmlImages && !state.loadImages
-      ? el('span', {
-          class: 'reader-hint',
-          title: '可在「设置 → 邮件图片」里允许加载外部图片',
-        }, '外部图片已拦截（设置里可开启）')
-      : null,
-  ]);
+  const toolbar = detail.is_draft
+    ? el('div', { class: 'reader-toolbar' }, [
+        el('button', { class: 'primary', title: '继续编辑这封草稿', onclick: () => openDraftInCompose(detail.id, detail) }, '编辑草稿'),
+        el('button', { class: 'danger', title: '删除这封草稿', onclick: () => deleteMessageById(detail) }, '删除草稿'),
+      ])
+    : el('div', { class: 'reader-toolbar' }, [
+        el('button', { class: 'primary', title: '回复发件人', onclick: () => replyToMessage(detail) }, '回复'),
+        el('button', { title: '转发这封邮件', onclick: () => forwardMessage(detail) }, '转发'),
+        hasHtmlImages && !state.loadImages
+          ? el('span', {
+              class: 'reader-hint',
+              title: '可在「设置 → 邮件图片」里允许加载外部图片',
+            }, '外部图片已拦截（设置里可开启）')
+          : null,
+      ]);
 
   const fromLine =
     `${detail.from_name ? detail.from_name + ' ' : ''}<${detail.from_addr || ''}>`;
@@ -1068,6 +1102,15 @@ function openMessageMenu(event, message) {
 function renderMessageMenu(message) {
   closeFolderMenu();
   const menu = el('div', { class: 'context-menu' });
+  const isDraft = Boolean(message.is_draft) || folderTypeForMessage(message) === 'drafts';
+  if (isDraft) {
+    appendContextItem(menu, '编辑草稿', () => openDraftInCompose(message.id));
+    appendContextItem(menu, '下载 .eml', () => window.open(`/api/messages/${message.id}/raw`, '_blank'));
+    appendContextItem(menu, '删除草稿', () => deleteMessageById(message), { danger: true });
+    positionContextMenu(menu, lastMenuPoint.x, lastMenuPoint.y);
+    folderMenu = menu;
+    return;
+  }
   appendContextItem(menu, message.is_starred ? '取消标星' : '标星', () => toggleMessageStar(message));
   appendContextItem(menu, message.is_read ? '标记为未读' : '标记为已读',
     () => setMessageReadState(message, !message.is_read));
@@ -1153,8 +1196,13 @@ async function moveMessageTo(message, folderId) {
 
 async function deleteMessageById(message) {
   try {
+    const isDraft = Boolean(message.is_draft) || folderTypeForMessage(message) === 'drafts';
+    if (isDraft && !confirm('删除这封草稿？删除后不可恢复。')) return;
     const result = await api(`/api/messages/${message.id}`, { method: 'DELETE' });
-    if (result.permanent) {
+    if (result.discarded_draft) {
+      toast('草稿已删除');
+      if (state.composeDraftId === message.id) resetComposeState();
+    } else if (result.permanent) {
       toast('已彻底删除；下次 POP3 收取会重新下载这封邮件');
     } else {
       toast('已移入废件箱');
@@ -1523,6 +1571,36 @@ $('folder-name').addEventListener('keydown', (event) => {
 // ---------------------------------------------------------------- 写邮件（整页写信，仿 QQ 邮箱）
 
 state.composeFiles = [];
+state.composeDraftId = null;
+state.composeInitial = '';
+state.composeSaving = false;
+
+function composeSnapshot() {
+  return JSON.stringify({
+    accountId: $('cmp-account').value,
+    to: $('cmp-to').value,
+    cc: $('cmp-cc-row').hidden ? '' : $('cmp-cc').value,
+    bcc: $('cmp-bcc-row').hidden ? '' : $('cmp-bcc').value,
+    subject: $('cmp-subject').value,
+    body: $('cmp-body').value,
+    files: state.composeFiles.map((file) => [file.name, file.size]),
+  });
+}
+
+function markComposeClean() {
+  state.composeInitial = composeSnapshot();
+}
+
+function isComposeDirty() {
+  return !$('compose-view').hidden && composeSnapshot() !== state.composeInitial;
+}
+
+function resetComposeState() {
+  state.composeDraftId = null;
+  state.composeFiles = [];
+  state.composeInitial = '';
+  $('cmp-status').textContent = '';
+}
 
 function openCompose() {
   if (!state.accounts.length) {
@@ -1542,24 +1620,86 @@ function openCompose() {
   $('cmp-cc-row').hidden = true;
   $('cmp-bcc-row').hidden = true;
   $('cmp-status').textContent = '';
+  state.composeDraftId = null;
   state.composeFiles = [];
   renderComposeAttachments();
 
   $('main-layout').classList.add('composing');
   $('compose-view').hidden = false;
   $('cmp-to').focus();
+  markComposeClean();
 }
 
 function closeCompose() {
   $('main-layout').classList.remove('composing');
   $('compose-view').hidden = true;
   if (isMobileLayout()) setMobileView('list');
-  state.composeFiles = [];
-  $('cmp-status').textContent = '';
+  resetComposeState();
+}
+
+async function requestCloseCompose() {
+  if (!isComposeDirty()) {
+    closeCompose();
+    return;
+  }
+  if (confirm('保存修改到草稿箱？\n\n确定：保存并关闭\n取消：选择丢弃或继续编辑')) {
+    await saveComposeDraft(true);
+    return;
+  }
+  if (confirm('不保存并丢弃本次修改？')) {
+    closeCompose();
+  }
+}
+
+async function openDraftInCompose(id, preloaded = null) {
+  if (!state.accounts.length) {
+    toast('请先创建用户', true);
+    return;
+  }
+  try {
+    const detail = preloaded || await api(`/api/messages/${id}`);
+    openCompose();
+    const accountId = detail.account_id
+      || state.currentAccountId
+      || (state.accounts.find((account) => account.email_address === detail.from_addr) || {}).id;
+    if (accountId) $('cmp-account').value = String(accountId);
+    $('cmp-to').value = (detail.to_addrs || []).join(', ');
+    $('cmp-cc').value = (detail.cc_addrs || []).join(', ');
+    $('cmp-bcc').value = (detail.bcc_addrs || []).join(', ');
+    $('cmp-cc-row').hidden = !(detail.cc_addrs || []).length;
+    $('cmp-bcc-row').hidden = !(detail.bcc_addrs || []).length;
+    $('cmp-subject').value = detail.subject || '';
+    $('cmp-body').value = detail.body_text || messagePlainBody(detail) || '';
+    state.composeDraftId = detail.id;
+
+    const attachments = detail.attachments || [];
+    if (attachments.length) {
+      $('cmp-status').textContent = `正在读取 ${attachments.length} 个草稿附件…`;
+    }
+    for (const att of attachments) {
+      try {
+        const res = await fetch(attachmentUrl(detail, att, false));
+        if (!res.ok) continue;
+        const blob = await res.blob();
+        const name = att.filename || `attachment-${att.part_index + 1}`;
+        state.composeFiles.push(new File([blob], name, {
+          type: att.content_type || blob.type || 'application/octet-stream',
+        }));
+      } catch (_) { /* 单个附件失败不影响编辑 */ }
+    }
+    renderComposeAttachments();
+    $('cmp-status').textContent = '';
+    markComposeClean();
+    state.currentMessageId = null;
+    for (const node of document.querySelectorAll('.message-item')) node.classList.remove('active');
+  } catch (err) {
+    $('cmp-status').textContent = '';
+    toast(err.message, true);
+  }
 }
 
 $('btn-compose').addEventListener('click', openCompose);
-$('cmp-close').addEventListener('click', closeCompose);
+$('cmp-close').addEventListener('click', requestCloseCompose);
 
 $('cmp-cc-toggle').addEventListener('click', () => {
   const rows = [$('cmp-cc-row'), $('cmp-bcc-row')];
@@ -1567,8 +1707,27 @@ $('cmp-cc-toggle').addEventListener('click', () => {
   for (const row of rows) row.hidden = !show;
 });
 
-$('cmp-discard').addEventListener('click', () => {
-  if (confirm('丢弃这封邮件？未保存的内容会丢失。')) closeCompose();
+$('cmp-discard').addEventListener('click', async () => {
+  const hasDraft = Boolean(state.composeDraftId);
+  const message = hasDraft
+    ? '丢弃这封邮件并删除草稿？删除后不可恢复。'
+    : '丢弃这封邮件？未保存的内容会丢失。';
+  if (!confirm(message)) return;
+  const draftId = state.composeDraftId;
+  if (draftId) {
+    try {
+      await api(`/api/messages/${draftId}`, { method: 'DELETE' });
+      toast('草稿已删除');
+    } catch (err) {
+      toast(err.message, true);
+      return;
+    }
+  }
+  closeCompose();
+  if (draftId) {
+    await loadAccounts();
+    await loadMessages();
+  }
 });
 
 // ---------- 附件 ----------
@@ -1614,15 +1773,17 @@ async function fileToBase64(file) {
 
 // ---------- 保存草稿 ----------
 
-$('cmp-draft').addEventListener('click', async () => {
+async function saveComposeDraft(closeAfter = false) {
   const accountId = Number($('cmp-account').value);
   if (!accountId) {
     toast('请选择发件账户', true);
-    return;
+    return false;
   }
+  if (state.composeSaving) return false;
   const attachmentCount = state.composeFiles.length;
 
   try {
+    state.composeSaving = true;
     $('cmp-status').textContent = attachmentCount ? '正在上传附件并保存…' : '正在保存…';
     const attachments = [];
     for (const file of state.composeFiles) {
@@ -1633,27 +1794,45 @@ $('cmp-draft').addEventListener('click', async () => {
       });
     }
 
+    const payload = {
+      account_id: accountId,
+      to: $('cmp-to').value.trim(),
+      cc: $('cmp-cc').value.trim(),
+      bcc: $('cmp-bcc').value.trim(),
+      subject: $('cmp-subject').value.trim(),
+      body: $('cmp-body').value,
+      attachments,
+    };
+    if (state.composeDraftId) payload.draft_id = state.composeDraftId;
+
     const result = await api('/api/messages/draft', {
       method: 'POST',
-      body: JSON.stringify({
-        account_id: accountId,
-        to: $('cmp-to').value.trim(),
-        cc: $('cmp-cc').value.trim(),
-        bcc: $('cmp-bcc').value.trim(),
-        subject: $('cmp-subject').value.trim(),
-        body: $('cmp-body').value,
-        attachments,
-      }),
+      body: JSON.stringify(payload),
     });
 
-    closeCompose();
-    toast(attachmentCount ? `草稿已保存（含 ${attachmentCount} 个附件）` : '已保存到草稿箱');
+    state.composeDraftId = result.draft_id || result.id;
+    markComposeClean();
+    $('cmp-status').textContent = attachmentCount
+      ? `草稿已保存（含 ${attachmentCount} 个附件）`
+      : '草稿已保存';
+    toast(result.created
+      ? (attachmentCount ? `草稿已保存（含 ${attachmentCount} 个附件）` : '已保存到草稿箱')
+      : '草稿已更新');
     await loadAccounts();
-    selectFolder(accountId, result.folder_id);
+    if (state.currentFolderId) await loadMessages();
+    if (closeAfter) closeCompose();
+    return true;
   } catch (err) {
     $('cmp-status').textContent = '';
     toast(err.message, true);
+    return false;
+  } finally {
+    state.composeSaving = false;
   }
+}
+
+$('cmp-draft').addEventListener('click', async () => {
+  await saveComposeDraft(false);
 });
 
 // 拖拽文件到写信区域即添加附件
@@ -1698,17 +1877,20 @@ $('cmp-send').addEventListener('click', async () => {
       });
     }
 
+    const payload = {
+      account_id: accountId,
+      to: $('cmp-to').value.trim(),
+      cc: $('cmp-cc').value.trim(),
+      bcc: $('cmp-bcc').value.trim(),
+      subject: $('cmp-subject').value.trim(),
+      body: $('cmp-body').value,
+      attachments,
+    };
+    if (state.composeDraftId) payload.draft_id = state.composeDraftId;
+
     const result = await api('/api/messages/send', {
       method: 'POST',
-      body: JSON.stringify({
-        account_id: accountId,
-        to: $('cmp-to').value.trim(),
-        cc: $('cmp-cc').value.trim(),
-        bcc: $('cmp-bcc').value.trim(),
-        subject: $('cmp-subject').value.trim(),
-        body: $('cmp-body').value,
-        attachments,
-      }),
+      body: JSON.stringify(payload),
     });
 
     closeCompose();

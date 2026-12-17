@@ -18,6 +18,34 @@ pub struct OutgoingAttachment {
     pub data: Vec<u8>,
 }
 
+/// 生成带发件域名的 RFC 5322 Message-ID（不含尖括号）。
+///
+/// lettre 未启用 `hostname` feature 时默认会生成 `@localhost`，容易拉高反垃圾评分，
+/// 因此这里显式使用发件邮箱域名。
+pub fn generate_message_id(account: &Account) -> Result<String> {
+    let domain = account
+        .email_address
+        .rsplit_once('@')
+        .map(|(_, d)| d.trim())
+        .filter(|d| {
+            !d.is_empty()
+                && d.bytes()
+                    .all(|b| b.is_ascii() && !b.is_ascii_control() && b != b' ' && b != b'<' && b != b'>')
+        })
+        .unwrap_or("wormail.local");
+    let mut random = [0u8; 12];
+    getrandom::fill(&mut random).map_err(|e| anyhow!("生成 Message-ID 失败: {e}"))?;
+    let mut suffix = String::with_capacity(random.len() * 2);
+    for byte in random {
+        suffix.push_str(&format!("{byte:02x}"));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(format!("{nanos}.{suffix}@{domain}"))
+}
+
 fn parse_mailboxes(addrs: &[String], field: &str) -> Result<Vec<Mailbox>> {
     addrs
         .iter()
@@ -44,9 +72,11 @@ pub fn build_message(
         .parse()
         .map_err(|e| anyhow!("发件地址非法: {e}"))?;
     let from = Mailbox::new(account.display_name.clone(), from_addr);
+    let message_id = generate_message_id(account)?;
 
     let mut builder = Message::builder()
         .from(from)
+        .message_id(Some(format!("<{message_id}>")))
         .subject(if subject.trim().is_empty() {
             "(无主题)".to_string()
         } else {
@@ -145,4 +175,67 @@ pub fn test_connection(account: &Account, password: &str) -> Result<String> {
         .test_connection()
         .map_err(|e| anyhow!("SMTP 连接/认证失败: {e}"))?;
     Ok("SMTP 连接与认证正常".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_account() -> Account {
+        Account {
+            id: 1,
+            email_address: "sender@example.com".to_string(),
+            display_name: Some("Sender".to_string()),
+            protocol: "imap".to_string(),
+            incoming_host: None,
+            incoming_port: None,
+            incoming_ssl: true,
+            outgoing_host: Some("smtp.example.com".to_string()),
+            outgoing_port: Some(465),
+            outgoing_ssl: true,
+            username: None,
+            has_password: true,
+            is_active: true,
+            last_ok_at: None,
+            last_error: None,
+            last_error_at: None,
+            last_error_kind: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn build_message_has_standard_headers_and_sender_domain_message_id() {
+        let account = test_account();
+        let message = build_message(
+            &account,
+            &["to@example.net".to_string()],
+            &[],
+            &[],
+            "测试主题",
+            "测试正文",
+            &[],
+        )
+        .expect("build message");
+        let raw = String::from_utf8(message.formatted()).expect("utf8 raw");
+
+        let message_id_line = raw
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("message-id:"))
+            .expect("缺少 Message-ID 头");
+        assert!(message_id_line.contains("@example.com>"), "Message-ID 应使用发件域名: {message_id_line}");
+        assert!(!message_id_line.contains("@localhost"), "不应生成 @localhost: {message_id_line}");
+        assert!(raw.to_ascii_lowercase().contains("\ndate:"), "缺少 Date 头");
+        assert!(raw.to_ascii_lowercase().contains("mime-version:"), "缺少 MIME-Version 头");
+    }
+
+    #[test]
+    fn generated_message_ids_are_unique() {
+        let account = test_account();
+        let first = generate_message_id(&account).unwrap();
+        let second = generate_message_id(&account).unwrap();
+        assert_ne!(first, second);
+        assert!(first.ends_with("@example.com"));
+    }
 }

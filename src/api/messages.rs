@@ -26,6 +26,9 @@ pub struct DraftAttachment {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct DraftRequest {
     pub account_id: i64,
+    /// 已有草稿 id；传入时原地更新同一封草稿，不再新建。
+    #[serde(default)]
+    pub draft_id: Option<i64>,
     #[serde(default)]
     pub attachments: Vec<DraftAttachment>,
     #[serde(default)]
@@ -184,91 +187,239 @@ fn build_draft_raw(
     raw.into_bytes()
 }
 
+fn saved_password(state: &SharedState, account_id: i64) -> Option<String> {
+    let conn = state.db.lock().unwrap();
+    let enc = queries::get_password_enc(&conn, account_id).ok().flatten()?;
+    state.crypto.decrypt(&enc).ok()
+}
+
+async fn delete_remote_message_best_effort(
+    state: &SharedState,
+    account_id: i64,
+    kind: &'static str,
+    remote_path: Option<String>,
+    uid: Option<i64>,
+) {
+    let Some(uid) = uid else { return };
+    let (account, password) = {
+        let conn = state.db.lock().unwrap();
+        let Ok(Some(account)) = queries::get_account(&conn, account_id) else { return };
+        let Some(enc) = queries::get_password_enc(&conn, account_id).ok().flatten() else { return };
+        let Ok(password) = state.crypto.decrypt(&enc) else { return };
+        (account, password)
+    };
+    if account.protocol != "imap" {
+        return;
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        crate::mail::imap_sync::delete_from_kind(
+            &account,
+            &password,
+            kind,
+            remote_path.as_deref(),
+            uid,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::warn!("删除远端 {kind} 邮件失败（不影响本地）: {err:#}"),
+        Err(err) => tracing::warn!("删除远端 {kind} 邮件线程异常: {err}"),
+    }
+}
+
 /// 把撰写的内容保存为草稿（写入该账户的草稿箱）。
+/// 传入 `draft_id` 时原地更新同一封草稿。
 pub async fn save_draft(
     State(state): State<SharedState>,
     Json(req): Json<DraftRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let conn = state.db.lock().unwrap();
-    let account = queries::get_account(&conn, req.account_id)?
-        .ok_or_else(|| ApiError::not_found(format!("账户 {} 不存在", req.account_id)))?;
-
-    let drafts_folder = match queries::list_folders(&conn, req.account_id)?
-        .into_iter()
-        .find(|folder| folder.kind == "drafts")
-    {
-        Some(folder) => folder.id,
-        None => queries::create_folder(&conn, req.account_id, "草稿箱", "drafts", None, None)?,
-    };
-
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let message_id = format!("draft-{nanos}@wormail");
     let prepared = prepare_attachments(&req.attachments)
         .map_err(|e| ApiError::bad_request(format!("附件 base64 解析失败: {e}")))?;
-    let raw = build_draft_raw(
-        &account.email_address,
-        &req.to,
-        &req.cc,
-        &req.bcc,
-        &req.subject,
-        &req.body,
-        &message_id,
-        &prepared,
-    );
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
 
-    let message = NewMessage {
-        account_id: req.account_id,
-        folder_id: drafts_folder,
-        message_id: Some(format!("msgid:{message_id}")),
-        uid: None,
-        subject: Some(req.subject.clone()),
-        from_addr: Some(account.email_address.clone()),
-        from_name: account.display_name.clone(),
-        to_addrs: addrs_to_json(&split_addrs(&req.to)),
-        cc_addrs: addrs_to_json(&split_addrs(&req.cc)),
-        bcc_addrs: addrs_to_json(&split_addrs(&req.bcc)),
-        date_sent: Some(now),
-        date_received: Some(now),
-        body_text: Some(req.body.clone()),
-        body_html: None,
-        raw_content: raw.clone(),
-        size_bytes: raw.len() as i64,
-        has_attachments: !prepared.is_empty(),
-        is_read: true,
-        is_starred: false,
-        is_draft: true,
-        source: "local_import".to_string(),
-    };
-    let id = queries::insert_message(&conn, &message)?;
-    for (index, attachment) in prepared.iter().enumerate() {
-        queries::insert_attachment(
-            &conn,
+    let (account, drafts_folder, drafts_remote, id, raw, old_uid, old_remote, created) = {
+        let conn = state.db.lock().unwrap();
+        let account = queries::get_account(&conn, req.account_id)?
+            .ok_or_else(|| ApiError::not_found(format!("账户 {} 不存在", req.account_id)))?;
+
+        let drafts = queries::list_folders(&conn, req.account_id)?
+            .into_iter()
+            .find(|folder| folder.kind == "drafts");
+        let (drafts_folder, drafts_remote) = match drafts {
+            Some(folder) => (folder.id, folder.remote_path.clone()),
+            None => (
+                queries::create_folder(&conn, req.account_id, "草稿箱", "drafts", None, None)?,
+                None,
+            ),
+        };
+
+        // 已有草稿：校验归属并沿用稳定 Message-ID
+        let existing = if let Some(draft_id) = req.draft_id {
+            let meta = queries::message_mailbox_meta(&conn, draft_id)?
+                .ok_or_else(|| ApiError::not_found(format!("草稿 {draft_id} 不存在")))?;
+            let (account_id, _folder_id, is_draft, uid, folder_kind, remote_path) = meta;
+            if account_id != req.account_id || !is_draft || folder_kind != "drafts" {
+                return Err(ApiError::bad_request("指定的邮件不是该账户的草稿"));
+            }
+            let existing_message_id: Option<String> = conn.query_row(
+                "SELECT message_id FROM messages WHERE id = ?1",
+                [draft_id],
+                |r| r.get(0),
+            )?;
+            Some((draft_id, existing_message_id, uid, remote_path))
+        } else {
+            None
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let message_id = existing
+            .as_ref()
+            .and_then(|(_, mid, _, _)| mid.as_deref())
+            .map(|mid| mid.strip_prefix("msgid:").unwrap_or(mid).to_string())
+            .unwrap_or_else(|| format!("draft-{nanos}@wormail"));
+        let raw = build_draft_raw(
+            &account.email_address,
+            &req.to,
+            &req.cc,
+            &req.bcc,
+            &req.subject,
+            &req.body,
+            &message_id,
+            &prepared,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let mut message = NewMessage {
+            account_id: req.account_id,
+            folder_id: drafts_folder,
+            message_id: Some(format!("msgid:{message_id}")),
+            uid: None,
+            subject: Some(req.subject.clone()),
+            from_addr: Some(account.email_address.clone()),
+            from_name: account.display_name.clone(),
+            to_addrs: addrs_to_json(&split_addrs(&req.to)),
+            cc_addrs: addrs_to_json(&split_addrs(&req.cc)),
+            bcc_addrs: addrs_to_json(&split_addrs(&req.bcc)),
+            date_sent: Some(now),
+            date_received: Some(now),
+            body_text: Some(req.body.clone()),
+            body_html: None,
+            raw_content: raw.clone(),
+            size_bytes: raw.len() as i64,
+            has_attachments: !prepared.is_empty(),
+            is_read: true,
+            is_starred: false,
+            is_draft: true,
+            source: "local_import".to_string(),
+        };
+
+        let (id, old_uid, old_remote, created) = if let Some((draft_id, _, uid, remote)) = existing {
+            message.uid = uid;
+            if !queries::update_draft_message(&conn, draft_id, &message)? {
+                return Err(ApiError::not_found(format!("草稿 {draft_id} 不存在")));
+            }
+            queries::delete_attachments_for_message(&conn, draft_id)?;
+            for (index, attachment) in prepared.iter().enumerate() {
+                queries::insert_attachment(
+                    &conn,
+                    draft_id,
+                    Some(&attachment.filename),
+                    Some(&attachment.content_type),
+                    Some(attachment.size_bytes),
+                    None,
+                    index as i64,
+                )?;
+            }
+            queries::recalc_folder_counts(&conn, drafts_folder)?;
+            (draft_id, uid, remote, false)
+        } else {
+            let id = queries::insert_message(&conn, &message)?;
+            for (index, attachment) in prepared.iter().enumerate() {
+                queries::insert_attachment(
+                    &conn,
+                    id,
+                    Some(&attachment.filename),
+                    Some(&attachment.content_type),
+                    Some(attachment.size_bytes),
+                    None,
+                    index as i64,
+                )?;
+            }
+            queries::recalc_folder_counts(&conn, drafts_folder)?;
+            (id, None, None, true)
+        };
+        (
+            account,
+            drafts_folder,
+            drafts_remote,
             id,
-            Some(&attachment.filename),
-            Some(&attachment.content_type),
-            Some(attachment.size_bytes),
-            None,
-            index as i64,
-        )?;
+            raw,
+            old_uid,
+            old_remote,
+            created,
+        )
+    };
+
+    // IMAP 草稿尽力同步：更新时先删旧远端副本再追加新副本，失败不影响本地保存
+    if account.protocol == "imap" {
+        if let Some(password) = saved_password(&state, account.id) {
+            if old_uid.is_some() {
+                delete_remote_message_best_effort(
+                    &state,
+                    account.id,
+                    "drafts",
+                    old_remote.clone().or_else(|| drafts_remote.clone()),
+                    old_uid,
+                )
+                .await;
+            }
+            let account_bg = account.clone();
+            let remote_bg = drafts_remote.clone();
+            let raw_bg = raw.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                crate::mail::imap_sync::append_to_kind(
+                    &account_bg,
+                    &password,
+                    "drafts",
+                    remote_bg.as_deref(),
+                    &raw_bg,
+                    Some("\\Draft"),
+                )
+            })
+            .await;
+            match result {
+                Ok(Ok(uid)) => {
+                    if let Some(uid) = uid {
+                        let conn = state.db.lock().unwrap();
+                        let _ = queries::update_message_uid(&conn, id, Some(uid));
+                    }
+                }
+                Ok(Err(err)) => tracing::warn!("同步草稿到 IMAP 失败（已保留本地草稿）: {err:#}"),
+                Err(err) => tracing::warn!("同步草稿到 IMAP 线程异常: {err}"),
+            }
+        }
     }
-    queries::recalc_folder_counts(&conn, drafts_folder)?;
 
     Ok(Json(serde_json::json!({
         "id": id,
+        "draft_id": id,
         "folder_id": drafts_folder,
+        "created": created,
     })))
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct SendRequest {
     pub account_id: i64,
+    /// 从草稿发送时的草稿 id；发送成功后删除该草稿。
+    #[serde(default)]
+    pub draft_id: Option<i64>,
     #[serde(default)]
     pub to: String,
     #[serde(default)]
@@ -342,11 +493,26 @@ pub async fn send(
     let to = split_addrs(&req.to);
     let cc = split_addrs(&req.cc);
     let bcc = split_addrs(&req.bcc);
+    let bcc_for_sent = bcc.clone();
     let subject = req.subject.clone();
     let body = req.body.clone();
     if to.is_empty() {
         return Err(ApiError::bad_request("请至少填写一个收件人"));
     }
+
+    // 草稿发送：先确认草稿归属，同时记录远端 UID 以便发送成功后清理
+    let draft_meta = if let Some(draft_id) = req.draft_id {
+        let conn = state.db.lock().unwrap();
+        let meta = queries::message_mailbox_meta(&conn, draft_id)?
+            .ok_or_else(|| ApiError::not_found(format!("草稿 {draft_id} 不存在")))?;
+        let (account_id, _folder_id, is_draft, uid, folder_kind, remote_path) = meta;
+        if account_id != req.account_id || !is_draft || folder_kind != "drafts" {
+            return Err(ApiError::bad_request("指定的邮件不是该账户的草稿"));
+        }
+        Some((uid, remote_path))
+    } else {
+        None
+    };
 
     let account_bg = account.clone();
     let password_bg = password.clone();
@@ -383,14 +549,43 @@ pub async fn send(
 
     // 存进发件箱（解析真实发出的原文，保证附件 part_index 与下载接口一致）
     let parsed = crate::mail::parser::parse_eml(&raw)?;
-    let sent_folder = {
+    let (sent_folder, sent_remote) = {
         let conn = state.db.lock().unwrap();
         let folders = queries::list_folders(&conn, account.id)?;
         match folders.into_iter().find(|folder| folder.kind == "sent") {
-            Some(folder) => folder.id,
-            None => queries::create_folder(&conn, account.id, "发件箱", "sent", None, None)?,
+            Some(folder) => (folder.id, folder.remote_path.clone()),
+            None => (
+                queries::create_folder(&conn, account.id, "发件箱", "sent", None, None)?,
+                None,
+            ),
         }
     };
+
+    // IMAP 账户尽力把已发送副本 APPEND 到远端 Sent 文件夹
+    let mut remote_uid = None;
+    if account.protocol == "imap" {
+        let account_bg = account.clone();
+        let password_bg = password.clone();
+        let raw_bg = raw.clone();
+        let remote_bg = sent_remote.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::mail::imap_sync::append_to_kind(
+                &account_bg,
+                &password_bg,
+                "sent",
+                remote_bg.as_deref(),
+                &raw_bg,
+                Some("\\Seen"),
+            )
+        })
+        .await;
+        match result {
+            Ok(Ok(uid)) => remote_uid = uid,
+            Ok(Err(err)) => tracing::warn!("保存已发送邮件到 IMAP 失败（已保留本地副本）: {err:#}"),
+            Err(err) => tracing::warn!("保存已发送邮件到 IMAP 线程异常: {err}"),
+        }
+    }
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -399,13 +594,14 @@ pub async fn send(
         account_id: account.id,
         folder_id: sent_folder,
         message_id: Some(parsed.dedupe_key.clone()),
-        uid: None,
+        uid: remote_uid,
         subject: parsed.subject.clone(),
         from_addr: parsed.from_addr.clone(),
         from_name: parsed.from_name.clone(),
         to_addrs: addrs_to_json(&parsed.to_addrs),
         cc_addrs: addrs_to_json(&parsed.cc_addrs),
-        bcc_addrs: addrs_to_json(&parsed.bcc_addrs),
+        // lettre 会从原文头里移除 Bcc，这里使用发送请求中的密送地址
+        bcc_addrs: addrs_to_json(&bcc_for_sent),
         date_sent: parsed.date_sent.or(Some(now)),
         date_received: Some(now),
         body_text: parsed.body_text.clone(),
@@ -433,9 +629,24 @@ pub async fn send(
                 att.part_index,
             )?;
         }
+        if let Some(draft_id) = req.draft_id {
+            let _ = queries::hard_delete_message(&conn, draft_id)?;
+        }
         queries::recalc_folder_counts(&conn, sent_folder)?;
         id
     };
+
+    // 发送成功后尽力清理远端旧草稿
+    if let Some((old_uid, old_remote)) = draft_meta {
+        delete_remote_message_best_effort(
+            &state,
+            account.id,
+            "drafts",
+            old_remote,
+            old_uid,
+        )
+        .await;
+    }
 
     Ok(Json(serde_json::json!({
         "id": id,
@@ -529,35 +740,82 @@ pub async fn soft_delete(
     State(state): State<SharedState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let conn = state.db.lock().unwrap();
-    let Some((account_id, folder_id)) = queries::message_account(&conn, id)? else {
-        return Err(ApiError::not_found(format!("邮件 {id} 不存在")));
-    };
-    let folder = queries::get_folder(&conn, folder_id)?
-        .ok_or_else(|| ApiError::internal("邮件所在文件夹不存在"))?;
-
-    // 废件箱内删除 = 彻底删除（并清 UIDL，下次 POP3 收取会重新下载）
-    if folder.kind == "trash" {
-        let deleted = queries::hard_delete_message(&conn, id)?;
-        return Ok(Json(serde_json::json!({
-            "deleted": deleted,
-            "permanent": true,
-        })));
+    enum Outcome {
+        Permanent {
+            deleted: bool,
+            discarded_draft: bool,
+            remote_cleanup: Option<(i64, Option<i64>, Option<String>)>,
+        },
+        Moved {
+            folder_id: i64,
+        },
     }
 
-    let trash_id = match queries::list_folders(&conn, account_id)?
-        .into_iter()
-        .find(|folder| folder.kind == "trash")
-    {
-        Some(folder) => folder.id,
-        None => queries::create_folder(&conn, account_id, "废件箱", "trash", None, None)?,
+    let outcome = {
+        let conn = state.db.lock().unwrap();
+        let Some((account_id, folder_id)) = queries::message_account(&conn, id)? else {
+            return Err(ApiError::not_found(format!("邮件 {id} 不存在")));
+        };
+        let folder = queries::get_folder(&conn, folder_id)?
+            .ok_or_else(|| ApiError::internal("邮件所在文件夹不存在"))?;
+
+        // 废件箱内删除 = 彻底删除（并清 UIDL，下次 POP3 收取会重新下载）
+        // 草稿箱内删除草稿也直接彻底删除，不进入废件箱（与其他邮件客户端一致）
+        if folder.kind == "trash" || folder.kind == "drafts" {
+            let remote_cleanup = if folder.kind == "drafts" {
+                queries::message_mailbox_meta(&conn, id).ok().flatten().and_then(
+                    |(account_id, _folder_id, is_draft, uid, folder_kind, remote_path)| {
+                        if is_draft && folder_kind == "drafts" {
+                            Some((account_id, uid, remote_path))
+                        } else {
+                            None
+                        }
+                    },
+                )
+            } else {
+                None
+            };
+            let deleted = queries::hard_delete_message(&conn, id)?;
+            Outcome::Permanent {
+                deleted,
+                discarded_draft: folder.kind == "drafts",
+                remote_cleanup,
+            }
+        } else {
+            let trash_id = match queries::list_folders(&conn, account_id)?
+                .into_iter()
+                .find(|folder| folder.kind == "trash")
+            {
+                Some(folder) => folder.id,
+                None => queries::create_folder(&conn, account_id, "废件箱", "trash", None, None)?,
+            };
+            queries::move_message(&conn, id, trash_id)?;
+            Outcome::Moved { folder_id: trash_id }
+        }
     };
-    queries::move_message(&conn, id, trash_id)?;
-    Ok(Json(serde_json::json!({
-        "deleted": true,
-        "moved_to_trash": true,
-        "folder_id": trash_id,
-    })))
+
+    match outcome {
+        Outcome::Permanent {
+            deleted,
+            discarded_draft,
+            remote_cleanup,
+        } => {
+            if let Some((account_id, uid, remote_path)) = remote_cleanup {
+                delete_remote_message_best_effort(&state, account_id, "drafts", remote_path, uid)
+                    .await;
+            }
+            Ok(Json(serde_json::json!({
+                "deleted": deleted,
+                "permanent": true,
+                "discarded_draft": discarded_draft,
+            })))
+        }
+        Outcome::Moved { folder_id } => Ok(Json(serde_json::json!({
+            "deleted": true,
+            "moved_to_trash": true,
+            "folder_id": folder_id,
+        }))),
+    }
 }
 
 pub async fn attachments(
